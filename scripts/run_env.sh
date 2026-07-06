@@ -5,6 +5,6 @@
 
 export MAMBA_ROOT_PREFIX='/scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/micromamba'
 export MAMBA_EXE='/home/lv7805/bin/micromamba'
-export HF_HOME='/scratch/gpfs/IOJALVO/genpu_cache'
+export HF_HOME='/scratch/gpfs/IOJALVO/lv7805/genpu_cache'
 
-exec "$MAMBA_EXE" run -n genpu "$@"
+exec "$MAMBA_EXE" run -n genpu2 "$@"

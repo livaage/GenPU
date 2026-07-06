@@ -6,8 +6,8 @@ Usage:
 
 Produces plots in {checkpoint_dir}/eval/:
 1. Hit count distributions (predicted vs true)
-2. Tracker hit spatial distributions (r, phi, z per layer)
-3. Calo hit distributions (eta, phi, energy per detector)
+2. Tracker hit spatial distributions (r, phi, z, time)
+3. Calo hit distributions (eta, phi, energy, contrib_frac, detector)
 4. Per-particle hit count accuracy by PDG class and pT bin
 5. Example event displays
 """
@@ -27,7 +27,8 @@ from tqdm.auto import tqdm
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from genpu.dataset import ParticleHitDataset
+from genpu.dataset import ParticleHitDataset, TRACKER_MEAN, TRACKER_STD, CALO_MEAN, CALO_STD
+from genpu.detector_geometry import LAYER_MEANS, LAYER_STDS, N_LAYERS
 from genpu.models.stage2 import Stage2Model
 from genpu.preprocessing import N_PDG_CLASSES, PDG_TO_CLASS
 
@@ -38,6 +39,31 @@ CLASS_TO_NAME = {
     9: "n", 10: "n̄", 11: "μ-", 12: "μ+",
     13: "K0L", 14: "K0S", 15: "π0", 16: "other",
 }
+
+
+def denorm_tracker(hits_norm, layer_classes=None):
+    """Denormalize tracker hits from per-layer-standardized to physical units.
+
+    Args:
+        hits_norm: (N, 4) per-layer-standardized (r, phi, z, time) residuals
+        layer_classes: (N,) int layer class indices. If None, falls back to global normalization.
+    """
+    out = hits_norm.copy()
+    if layer_classes is not None:
+        lc = np.clip(layer_classes.astype(int), 0, N_LAYERS - 1)
+        out = out * LAYER_STDS[lc] + LAYER_MEANS[lc]
+    else:
+        # Legacy global normalization
+        out = out * TRACKER_STD[1:] + TRACKER_MEAN[1:]
+    return out
+
+
+def denorm_calo(hits_norm):
+    """Denormalize calo hits from normalized to physical units."""
+    # hits_norm is (N, 5): normalized eta, phi, log_energy, contrib_frac, detector
+    out = hits_norm.copy()
+    out[:, :4] = out[:, :4] * CALO_STD[:4] + CALO_MEAN[:4]
+    return out
 
 
 def load_model(checkpoint_path, device):
@@ -51,7 +77,14 @@ def load_model(checkpoint_path, device):
         n_heads=cfg["n_heads"],
         diffusion_timesteps=cfg["diffusion_timesteps"],
     ).to(device)
-    model.load_state_dict(ckpt["model_state_dict"])
+
+    # Handle renamed keys from older checkpoints
+    state = ckpt["model_state_dict"]
+    remapped = {}
+    for k, v in state.items():
+        new_k = k.replace("calo_count_head.", "hit_count.")
+        remapped[new_k] = v
+    model.load_state_dict(remapped, strict=False)
     model.eval()
     return model, cfg
 
@@ -59,10 +92,10 @@ def load_model(checkpoint_path, device):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--checkpoint", type=str, required=True)
-    parser.add_argument("--data_dir", type=str, default="/scratch/gpfs/IOJALVO/genpu_data/preprocessed")
+    parser.add_argument("--data_dir", type=str, default="/scratch/gpfs/IOJALVO/lv7805/genpu_data/preprocessed")
     parser.add_argument("--n_samples", type=int, default=5000, help="Number of particles to evaluate")
     parser.add_argument("--n_steps", type=int, default=50, help="DDIM sampling steps")
-    parser.add_argument("--eval_shards", type=int, nargs="+", default=[9], help="Shard indices for eval (should not overlap with training)")
+    parser.add_argument("--eval_shards", type=int, nargs="+", default=[0], help="Shard indices for eval")
     parser.add_argument("--batch_size", type=int, default=256)
     args = parser.parse_args()
 
@@ -108,6 +141,7 @@ def main():
 
     for batch in tqdm(loader, desc="Generating"):
         pf = batch["particle_features"].to(device)
+        pa = batch["particle_aux"].to(device) if "particle_aux" in batch else None
         B = pf.shape[0]
 
         # Ground truth
@@ -116,17 +150,22 @@ def main():
         particle_pdg_classes.append(pf[:, 3].cpu().numpy())
         particle_log_pt.append(pf[:, 0].cpu().numpy())
 
-        # Collect true hit features (unpadded)
+        # Collect true hit features (unpadded, denormalized)
         for i in range(B):
             nt = batch["n_tracker"][i].item()
             nc = batch["n_calo"][i].item()
             if nt > 0:
-                true_trk_features.append(batch["tracker_hits"][i, :nt].numpy())
+                # Dataset returns (layer_class, r_resid, phi_resid, z_resid, time_resid)
+                # per-layer-standardized. Denorm using layer classes.
+                trk_lc = batch["tracker_hits"][i, :nt, 0].numpy()  # layer classes
+                trk_resid = batch["tracker_hits"][i, :nt, 1:].numpy()  # (nt, 4)
+                true_trk_features.append(denorm_tracker(trk_resid, trk_lc))
             if nc > 0:
-                true_cal_features.append(batch["calo_hits"][i, :nc].numpy())
+                cal_norm = batch["calo_hits"][i, :nc].numpy()  # (nc, 5)
+                true_cal_features.append(denorm_calo(cal_norm))
 
         # Generate
-        gen = model.generate(pf, n_steps=args.n_steps)
+        gen = model.generate(pf, particle_aux=pa, n_steps=args.n_steps)
         gen_n_trk.append(gen["n_tracker"].cpu().numpy())
         gen_n_cal.append(gen["n_calo"].cpu().numpy())
 
@@ -134,8 +173,10 @@ def main():
             nt = gen["n_tracker"][i].item()
             nc = gen["n_calo"][i].item()
             if nt > 0:
+                # Generated hits are in physical units (helix model) — no denorm needed
                 gen_trk_features.append(gen["tracker_hits"][i, :nt].cpu().numpy())
             if nc > 0:
+                # Generated hits are in physical units (shower model) — no denorm needed
                 gen_cal_features.append(gen["calo_hits"][i, :nc].cpu().numpy())
 
     true_n_trk = np.concatenate(true_n_trk)
@@ -240,19 +281,22 @@ def main():
     plt.savefig(eval_dir / "hit_counts_vs_pt.png", dpi=150, bbox_inches="tight")
     plt.close()
 
-    # ── Plot 4: Tracker hit spatial distributions ───────────────────────────
+    # ── Plot 4: Tracker hit spatial distributions (physical units) ──────────
 
     if true_trk_features and gen_trk_features:
         true_trk = np.concatenate(true_trk_features)
         gen_trk = np.concatenate(gen_trk_features)
 
-        fig, axes = plt.subplots(2, 3, figsize=(18, 10))
-        trk_names = ["r [mm]", "φ", "z [mm]", "time", "volume_id", "layer_id"]
+        fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+        trk_names = ["r [mm]", "φ [rad]", "z [mm]", "time [ns]"]
 
         for i, name in enumerate(trk_names):
-            ax = axes[i // 3, i % 3]
-            lo = min(true_trk[:, i].min(), gen_trk[:, i].min())
-            hi = max(true_trk[:, i].max(), gen_trk[:, i].max())
+            ax = axes[i // 2, i % 2]
+            # Use true distribution's 0.5-99.5 percentile for plot range
+            lo = np.percentile(true_trk[:, i], 0.5)
+            hi = np.percentile(true_trk[:, i], 99.5)
+            margin = (hi - lo) * 0.05
+            lo, hi = lo - margin, hi + margin
             bins = np.linspace(lo, hi, 80)
             ax.hist(true_trk[:, i], bins=bins, alpha=0.6, label="True", density=True)
             ax.hist(gen_trk[:, i], bins=bins, alpha=0.6, label="Generated", density=True)
@@ -260,12 +304,37 @@ def main():
             ax.set_ylabel("Density")
             ax.legend()
 
-        plt.suptitle("Tracker hit feature distributions", fontsize=14)
+        plt.suptitle("Tracker hit feature distributions (physical units)", fontsize=14)
         plt.tight_layout()
         plt.savefig(eval_dir / "tracker_hit_features.png", dpi=150, bbox_inches="tight")
         plt.close()
 
-    # ── Plot 5: Calo hit distributions ──────────────────────────────────────
+        # Also plot r-z and r-phi scatter (clipped to detector range)
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        n_scatter = min(2000, len(true_trk), len(gen_trk))
+        axes[0].scatter(true_trk[:n_scatter, 2], true_trk[:n_scatter, 0], s=1, alpha=0.3, label="True")
+        axes[0].scatter(gen_trk[:n_scatter, 2], gen_trk[:n_scatter, 0], s=1, alpha=0.3, label="Generated")
+        axes[0].set_xlabel("z [mm]")
+        axes[0].set_ylabel("r [mm]")
+        axes[0].set_title("Tracker r-z")
+        axes[0].set_xlim(-3200, 3200)
+        axes[0].set_ylim(0, 1100)
+        axes[0].legend()
+
+        axes[1].scatter(true_trk[:n_scatter, 1], true_trk[:n_scatter, 0], s=1, alpha=0.3, label="True")
+        axes[1].scatter(gen_trk[:n_scatter, 1], gen_trk[:n_scatter, 0], s=1, alpha=0.3, label="Generated")
+        axes[1].set_xlabel("φ [rad]")
+        axes[1].set_ylabel("r [mm]")
+        axes[1].set_title("Tracker r-φ")
+        axes[1].set_xlim(-3.5, 3.5)
+        axes[1].set_ylim(0, 1100)
+        axes[1].legend()
+
+        plt.tight_layout()
+        plt.savefig(eval_dir / "tracker_rz_rphi.png", dpi=150, bbox_inches="tight")
+        plt.close()
+
+    # ── Plot 5: Calo hit distributions (physical units) ─────────────────────
 
     if true_cal_features and gen_cal_features:
         true_cal = np.concatenate(true_cal_features)
@@ -276,8 +345,10 @@ def main():
 
         for i, name in enumerate(cal_names):
             ax = axes[i]
-            lo = min(true_cal[:, i].min(), gen_cal[:, i].min())
-            hi = max(true_cal[:, i].max(), gen_cal[:, i].max())
+            lo = np.percentile(true_cal[:, i], 0.5)
+            hi = np.percentile(true_cal[:, i], 99.5)
+            margin = (hi - lo) * 0.05
+            lo, hi = lo - margin, hi + margin
             bins = np.linspace(lo, hi, 80)
             ax.hist(true_cal[:, i], bins=bins, alpha=0.6, label="True", density=True)
             ax.hist(gen_cal[:, i], bins=bins, alpha=0.6, label="Generated", density=True)
@@ -285,14 +356,124 @@ def main():
             ax.set_ylabel("Density")
             ax.legend()
 
-        plt.suptitle("Calo hit feature distributions", fontsize=14)
+        plt.suptitle("Calo hit feature distributions (physical units)", fontsize=14)
         plt.tight_layout()
         plt.savefig(eval_dir / "calo_hit_features.png", dpi=150, bbox_inches="tight")
         plt.close()
 
+        # Calo η-φ scatter (clip to physical range)
+        fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+        n_scatter = min(5000, len(true_cal), len(gen_cal))
+
+        eta_range = (-4.0, 4.0)
+        phi_range = (-3.5, 3.5)
+        loge_range = (-20, -2)
+
+        axes[0].scatter(true_cal[:n_scatter, 0], true_cal[:n_scatter, 1], s=1, alpha=0.3, label="True")
+        axes[0].scatter(gen_cal[:n_scatter, 0], gen_cal[:n_scatter, 1], s=1, alpha=0.3, label="Generated")
+        axes[0].set_xlabel("η")
+        axes[0].set_ylabel("φ [rad]")
+        axes[0].set_title("Calo η-φ")
+        axes[0].set_xlim(eta_range)
+        axes[0].set_ylim(phi_range)
+        axes[0].legend()
+
+        # Calo η vs log(energy)
+        axes[1].scatter(true_cal[:n_scatter, 0], true_cal[:n_scatter, 2], s=1, alpha=0.3, label="True")
+        axes[1].scatter(gen_cal[:n_scatter, 0], gen_cal[:n_scatter, 2], s=1, alpha=0.3, label="Generated")
+        axes[1].set_xlabel("η")
+        axes[1].set_ylabel("log(energy)")
+        axes[1].set_title("Calo η vs energy")
+        axes[1].set_xlim(eta_range)
+        axes[1].set_ylim(loge_range)
+        axes[1].legend()
+
+        plt.tight_layout()
+        plt.savefig(eval_dir / "calo_eta_phi.png", dpi=150, bbox_inches="tight")
+        plt.close()
+
+        # ── Plot 5b: Calo detector code breakdown ──────────────────────────────
+
+        det_names = {9: "ECAL end-", 10: "ECAL bar", 11: "ECAL end+",
+                     12: "HCAL end-", 13: "HCAL bar", 14: "HCAL end+"}
+        true_det = true_cal[:, 4].round().astype(int)
+        gen_det = gen_cal[:, 4].round().astype(int)
+
+        fig, axes = plt.subplots(2, 2, figsize=(14, 10))
+
+        # (a) Detector code bar chart
+        ax = axes[0, 0]
+        codes = list(range(9, 15))
+        true_frac = [(true_det == c).sum() / len(true_det) * 100 for c in codes]
+        gen_frac = [(gen_det == c).sum() / len(gen_det) * 100 for c in codes]
+        x = np.arange(len(codes))
+        w = 0.35
+        ax.bar(x - w/2, true_frac, w, label="True", alpha=0.7)
+        ax.bar(x + w/2, gen_frac, w, label="Generated", alpha=0.7)
+        ax.set_xticks(x)
+        ax.set_xticklabels([det_names[c] for c in codes], rotation=30)
+        ax.set_ylabel("Fraction (%)")
+        ax.set_title("Detector subsystem distribution")
+        ax.legend()
+        for i, (tf, gf) in enumerate(zip(true_frac, gen_frac)):
+            ax.text(i - w/2, tf + 0.5, f"{tf:.1f}", ha="center", fontsize=8)
+            ax.text(i + w/2, gf + 0.5, f"{gf:.1f}", ha="center", fontsize=8)
+
+        # (b) Eta distribution per detector (ECAL vs HCAL)
+        ax = axes[0, 1]
+        ecal_codes = [9, 10, 11]
+        hcal_codes = [12, 13, 14]
+        true_ecal_mask = np.isin(true_det, ecal_codes)
+        true_hcal_mask = np.isin(true_det, hcal_codes)
+        gen_ecal_mask = np.isin(gen_det, ecal_codes)
+        gen_hcal_mask = np.isin(gen_det, hcal_codes)
+        eta_bins = np.linspace(-4, 4, 60)
+        ax.hist(true_cal[true_ecal_mask, 0], bins=eta_bins, alpha=0.4, label="True ECAL", density=True, color="C0")
+        ax.hist(true_cal[true_hcal_mask, 0], bins=eta_bins, alpha=0.4, label="True HCAL", density=True, color="C1")
+        ax.hist(gen_cal[gen_ecal_mask, 0], bins=eta_bins, alpha=0.4, label="Gen ECAL", density=True, histtype="step", linewidth=2, color="C0")
+        ax.hist(gen_cal[gen_hcal_mask, 0], bins=eta_bins, alpha=0.4, label="Gen HCAL", density=True, histtype="step", linewidth=2, color="C1")
+        ax.set_xlabel("η")
+        ax.set_ylabel("Density")
+        ax.set_title("η distribution: ECAL vs HCAL")
+        ax.legend(fontsize=8)
+
+        # (c) Energy distribution per subsystem
+        ax = axes[1, 0]
+        loge_bins = np.linspace(-12, -4, 60)
+        ax.hist(true_cal[true_ecal_mask, 2], bins=loge_bins, alpha=0.4, label="True ECAL", density=True, color="C0")
+        ax.hist(true_cal[true_hcal_mask, 2], bins=loge_bins, alpha=0.4, label="True HCAL", density=True, color="C1")
+        ax.hist(gen_cal[gen_ecal_mask, 2], bins=loge_bins, alpha=0.4, label="Gen ECAL", density=True, histtype="step", linewidth=2, color="C0")
+        ax.hist(gen_cal[gen_hcal_mask, 2], bins=loge_bins, alpha=0.4, label="Gen HCAL", density=True, histtype="step", linewidth=2, color="C1")
+        ax.set_xlabel("log(energy)")
+        ax.set_ylabel("Density")
+        ax.set_title("Energy distribution: ECAL vs HCAL")
+        ax.legend(fontsize=8)
+
+        # (d) Eta-detector scatter: are hits in the right eta regions?
+        ax = axes[1, 1]
+        jitter = 0.15
+        n_det_scatter = min(3000, len(true_cal), len(gen_cal))
+        ax.scatter(true_cal[:n_det_scatter, 0],
+                   true_det[:n_det_scatter] + np.random.uniform(-jitter, jitter, n_det_scatter),
+                   s=1, alpha=0.3, label="True")
+        ax.scatter(gen_cal[:n_det_scatter, 0],
+                   gen_det[:n_det_scatter] + np.random.uniform(-jitter, jitter, n_det_scatter),
+                   s=1, alpha=0.3, label="Generated")
+        ax.set_xlabel("η")
+        ax.set_ylabel("Detector code")
+        ax.set_yticks(codes)
+        ax.set_yticklabels([det_names[c] for c in codes])
+        ax.set_xlim(-4, 4)
+        ax.set_title("Detector assignment vs η")
+        ax.legend()
+
+        plt.suptitle("Calorimeter detector breakdown", fontsize=14)
+        plt.tight_layout()
+        plt.savefig(eval_dir / "calo_detector_breakdown.png", dpi=150, bbox_inches="tight")
+        plt.close()
+
     # ── Plot 6: Example particles ───────────────────────────────────────────
 
-    # Pick a few interesting particles (high pT charged)
     charged_mask = np.isin(particle_pdg_classes, [0, 1, 3, 4, 7, 8, 11, 12])
     high_pt_mask = particle_log_pt > 0  # pT > 1 GeV
     interesting = np.where(charged_mask & high_pt_mask)[0]
@@ -310,39 +491,45 @@ def main():
             pdg_cls = int(pf["particle_features"][3].item())
             pt = np.exp(pf["particle_features"][0].item())
 
-            # True hits
+            # True tracker hits: (layer_class, r_resid, phi_resid, z_resid, time_resid) per-layer-standardized
             nt = pf["n_tracker"]
             if nt > 0:
-                trk = pf["tracker_hits"][:nt].numpy()
-                axes[row, 0].scatter(trk[:, 2], trk[:, 0], s=20, c="blue", label="True")
+                trk_lc = pf["tracker_hits"][:nt, 0].numpy()
+                trk_resid = pf["tracker_hits"][:nt, 1:].numpy()
+                trk_phys = denorm_tracker(trk_resid, trk_lc)
+                axes[row, 0].scatter(trk_phys[:, 2], trk_phys[:, 0], s=20, c="blue", label="True")
 
             # Generate
             pf_tensor = pf["particle_features"].unsqueeze(0).to(device)
-            gen = model.generate(pf_tensor, n_steps=args.n_steps)
+            pa_tensor = pf["particle_aux"].unsqueeze(0).to(device) if "particle_aux" in pf else None
+            gen = model.generate(pf_tensor, particle_aux=pa_tensor, n_steps=args.n_steps)
             gnt = gen["n_tracker"][0].item()
             if gnt > 0:
-                gtrk = gen["tracker_hits"][0, :gnt].cpu().numpy()
-                axes[row, 0].scatter(gtrk[:, 2], gtrk[:, 0], s=20, c="red", marker="x", label="Generated")
+                # Generated hits already in physical units
+                gtrk_phys = gen["tracker_hits"][0, :gnt].cpu().numpy()
+                axes[row, 0].scatter(gtrk_phys[:, 2], gtrk_phys[:, 0], s=20, c="red", marker="x", label="Generated")
 
             axes[row, 0].set_xlabel("z [mm]")
             axes[row, 0].set_ylabel("r [mm]")
-            axes[row, 0].set_title(f"{CLASS_TO_NAME[pdg_cls]}, pT={pt:.2f} GeV, n_trk: true={nt} gen={gnt}")
+            axes[row, 0].set_title(f"{CLASS_TO_NAME.get(pdg_cls, '?')}, pT={pt:.2f} GeV, n_trk: true={nt} gen={gnt}")
             axes[row, 0].legend()
 
             # Calo
             nc = pf["n_calo"]
             if nc > 0:
-                cal = pf["calo_hits"][:nc].numpy()
-                axes[row, 1].scatter(cal[:, 0], cal[:, 1], s=20, c="blue", label="True")
+                cal_norm = pf["calo_hits"][:nc].numpy()
+                cal_phys = denorm_calo(cal_norm)
+                axes[row, 1].scatter(cal_phys[:, 0], cal_phys[:, 1], s=20, c="blue", label="True")
 
             gnc = gen["n_calo"][0].item()
             if gnc > 0:
-                gcal = gen["calo_hits"][0, :gnc].cpu().numpy()
-                axes[row, 1].scatter(gcal[:, 0], gcal[:, 1], s=20, c="red", marker="x", label="Generated")
+                gcal_norm = gen["calo_hits"][0, :gnc].cpu().numpy()
+                gcal_phys = denorm_calo(gcal_norm)
+                axes[row, 1].scatter(gcal_phys[:, 0], gcal_phys[:, 1], s=20, c="red", marker="x", label="Generated")
 
             axes[row, 1].set_xlabel("η")
             axes[row, 1].set_ylabel("φ")
-            axes[row, 1].set_title(f"{CLASS_TO_NAME[pdg_cls]}, pT={pt:.2f} GeV, n_cal: true={nc} gen={gnc}")
+            axes[row, 1].set_title(f"{CLASS_TO_NAME.get(pdg_cls, '?')}, pT={pt:.2f} GeV, n_cal: true={nc} gen={gnc}")
             axes[row, 1].legend()
 
         plt.tight_layout()
@@ -369,6 +556,35 @@ def main():
         },
     }
 
+    # Add tracker spatial accuracy if we have features
+    if true_trk_features and gen_trk_features:
+        true_trk_all = np.concatenate(true_trk_features)
+        gen_trk_all = np.concatenate(gen_trk_features)
+        n_common = min(len(true_trk_all), len(gen_trk_all))
+        if n_common > 0:
+            summary["tracker_spatial"] = {
+                "n_true_hits": int(len(true_trk_all)),
+                "n_gen_hits": int(len(gen_trk_all)),
+                "true_r_mean": float(true_trk_all[:, 0].mean()),
+                "gen_r_mean": float(gen_trk_all[:, 0].mean()),
+                "true_z_mean": float(true_trk_all[:, 2].mean()),
+                "gen_z_mean": float(gen_trk_all[:, 2].mean()),
+            }
+
+    # Add calo detector breakdown if we have features
+    if true_cal_features and gen_cal_features:
+        true_cal_all = np.concatenate(true_cal_features)
+        gen_cal_all = np.concatenate(gen_cal_features)
+        true_d = true_cal_all[:, 4].round().astype(int)
+        gen_d = gen_cal_all[:, 4].round().astype(int)
+        summary["calo_detector_fractions"] = {
+            f"det_{c}": {
+                "true_pct": float((true_d == c).sum() / len(true_d) * 100),
+                "gen_pct": float((gen_d == c).sum() / len(gen_d) * 100),
+            }
+            for c in range(9, 15)
+        }
+
     with open(eval_dir / "eval_summary.json", "w") as f:
         json.dump(summary, f, indent=2)
 
@@ -388,6 +604,12 @@ def main():
     print(f"  Within ±3:    {summary['calo_count_accuracy']['within_3']:.1%}")
     print(f"  Mean true:    {summary['calo_count_accuracy']['mean_true']:.2f}")
     print(f"  Mean gen:     {summary['calo_count_accuracy']['mean_gen']:.2f}")
+    if "tracker_spatial" in summary:
+        s = summary["tracker_spatial"]
+        print(f"\nTracker spatial:")
+        print(f"  True hits: {s['n_true_hits']}, Gen hits: {s['n_gen_hits']}")
+        print(f"  Mean r: true={s['true_r_mean']:.1f} mm, gen={s['gen_r_mean']:.1f} mm")
+        print(f"  Mean z: true={s['true_z_mean']:.1f} mm, gen={s['gen_z_mean']:.1f} mm")
     print(f"\nPlots saved to {eval_dir}/")
 
 

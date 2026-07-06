@@ -26,6 +26,7 @@ from genpu.data import (
     build_event_index,
     compute_eta_phi,
 )
+from genpu.detector_geometry import hits_to_layer_class
 
 
 # PDG class mapping: group ~4000 PDG codes into a small set of classes
@@ -92,7 +93,7 @@ def process_event_vectorized(
         particle_aux: (N_particles, 6) — primary, parent_id, vx, vy, vz, energy
         n_tracker_hits: (N_particles,) — int
         n_calo_hits: (N_particles,) — int
-        tracker_hits: list of (n_hits, 6) arrays — r, phi, z, time, volume_id, layer_id
+        tracker_hits: list of (n_hits, 5) arrays — layer_class, r, phi, z, time
         calo_hits: list of (n_hits, 5) arrays — eta, phi, log_energy, contrib_energy_frac, detector
         visible_mask: (N_particles,) — bool, True if particle has any hits
     """
@@ -134,8 +135,11 @@ def process_event_vectorized(
     trk_r = np.sqrt(trk_x**2 + trk_y**2)
     trk_phi = np.arctan2(trk_y, trk_x)
 
-    # Stack into (n_tracker_hits, 6): r, phi, z, time, volume_id, layer_id
-    trk_features = np.stack([trk_r, trk_phi, trk_z, trk_time, trk_vol, trk_layer], axis=1)
+    # Map (volume_id, layer_id) to layer_class index (0-47)
+    trk_layer_class = hits_to_layer_class(trk_vol, trk_layer).astype(np.float32)
+
+    # Stack into (n_tracker_hits, 5): layer_class, r, phi, z, time
+    trk_features = np.stack([trk_layer_class, trk_r, trk_phi, trk_z, trk_time], axis=1)
 
     # Sort tracker hits by particle_id for fast grouping
     trk_sort = np.argsort(trk_pid)
@@ -198,7 +202,7 @@ def process_event_vectorized(
         if n_trk > 0:
             tracker_hit_list.append(trk_features_sorted[lo:hi])
         else:
-            tracker_hit_list.append(np.empty((0, 6), dtype=np.float32))
+            tracker_hit_list.append(np.empty((0, 5), dtype=np.float32))
 
         # Calo: binary search in sorted flat table
         lo_c = np.searchsorted(flat_calo_pid_sorted, pid, side="left")
@@ -348,7 +352,7 @@ def process_shard(
         all_event_ids_s2.append(np.full(n_vis, eid, dtype=np.int32))
 
         for j in vis_idx:
-            all_tracker_hits.append(result["tracker_hits"][j])  # (n, 6) or (0, 6)
+            all_tracker_hits.append(result["tracker_hits"][j])  # (n, 5) or (0, 5)
             all_calo_hits.append(result["calo_hits"][j])        # (n, 5) or (0, 5)
 
     # ── Save Stage 2: flat with offsets ──
@@ -360,7 +364,7 @@ def process_shard(
         # Build tracker offset array
         trk_lengths = np.array([h.shape[0] for h in all_tracker_hits], dtype=np.int32)
         trk_offsets = np.concatenate([[0], np.cumsum(trk_lengths)]).astype(np.int32)
-        trk_flat = np.concatenate(all_tracker_hits) if trk_offsets[-1] > 0 else np.empty((0, 6), dtype=np.float32)
+        trk_flat = np.concatenate(all_tracker_hits) if trk_offsets[-1] > 0 else np.empty((0, 5), dtype=np.float32)
 
         # Build calo offset array
         cal_lengths = np.array([h.shape[0] for h in all_calo_hits], dtype=np.int32)

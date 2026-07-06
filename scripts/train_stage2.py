@@ -28,7 +28,7 @@ from genpu.models.stage2 import Stage2Model
 
 DEFAULT_CONFIG = {
     # Data
-    "data_dir": "/scratch/gpfs/IOJALVO/genpu_data/preprocessed",
+    "data_dir": "/scratch/gpfs/IOJALVO/lv7805/genpu_data/preprocessed",
     "n_shards": 10,         # number of shards to use (None = all)
     "val_fraction": 0.05,
 
@@ -40,26 +40,25 @@ DEFAULT_CONFIG = {
     "max_calo_hits": 64,
     "diffusion_timesteps": 1000,
     "dropout": 0.0,
+    "calo_model": "ar",  # "ar" (autoregressive) | "set" (parallel set predictor)
 
     # Training
-    "batch_size": 1024,
-    "lr": 1e-4,
+    "batch_size": 4096,
+    "lr": 3e-4,
     "weight_decay": 1e-4,
-    "warmup_steps": 1000,
-    "max_steps": 100_000,
+    "warmup_steps": 2000,
+    "max_steps": 200_000,
     "log_every": 100,
-    "val_every": 2000,
-    "save_every": 10_000,
+    "val_every": 5000,
+    "save_every": 20_000,
     "num_workers": 4,
 
-    # Loss weights
-    "count_loss_weight": 1.0,
-    "tracker_diff_weight": 1.0,
-    "calo_diff_weight": 1.0,
+    # Loss weights (all 1.0 by default, combined in model.training_step)
 
     # Output
-    "output_dir": "/scratch/gpfs/IOJALVO/genpu_data/checkpoints/stage2",
+    "output_dir": "/scratch/gpfs/IOJALVO/lv7805/genpu_data/checkpoints/stage2",
     "run_name": None,
+    "resume_from": None,  # path to checkpoint to resume from
 }
 
 
@@ -163,7 +162,9 @@ def main():
         n_heads=cfg["n_heads"],
         diffusion_timesteps=cfg["diffusion_timesteps"],
         dropout=cfg["dropout"],
+        calo_model=cfg["calo_model"],
     ).to(device)
+    print(f"  Calo model: {cfg['calo_model']}")
 
     n_params = count_parameters(model)
     print(f"  Model parameters: {n_params:,}")
@@ -175,35 +176,50 @@ def main():
     )
     scheduler = get_lr_schedule(optimizer, cfg["warmup_steps"], cfg["max_steps"])
 
+    # Resume from checkpoint if specified
+    start_step = 0
+    if cfg["resume_from"]:
+        print(f"  Resuming from {cfg['resume_from']}...")
+        ckpt = torch.load(cfg["resume_from"], map_location=device, weights_only=False)
+        model.load_state_dict(ckpt["model_state_dict"])
+        optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        scheduler.load_state_dict(ckpt["scheduler_state_dict"])
+        start_step = ckpt["step"]
+        print(f"  Resumed at step {start_step}")
+
     # ── Logging ─────────────────────────────────────────────────────────────
 
+    log_backend = "none"
     try:
         import wandb
         wandb.init(project="genpu", name=cfg["run_name"], config=cfg)
-        use_wandb = True
+        log_backend = "wandb"
         print("  Logging to wandb")
     except ImportError:
-        use_wandb = False
-        from torch.utils.tensorboard import SummaryWriter
-        writer = SummaryWriter(output_dir / "tb")
-        print(f"  Logging to tensorboard: {output_dir / 'tb'}")
+        try:
+            from torch.utils.tensorboard import SummaryWriter
+            writer = SummaryWriter(output_dir / "tb")
+            log_backend = "tensorboard"
+            print(f"  Logging to tensorboard: {output_dir / 'tb'}")
+        except ImportError:
+            print("  No wandb or tensorboard — logging to stdout only")
 
     def log_metrics(metrics, step):
-        if use_wandb:
+        if log_backend == "wandb":
             wandb.log(metrics, step=step)
-        else:
+        elif log_backend == "tensorboard":
             for k, v in metrics.items():
                 writer.add_scalar(k, v, step)
 
     # ── Training loop ───────────────────────────────────────────────────────
 
     model.train()
-    step = 0
+    step = start_step
     epoch = 0
     running_losses = {}
     t0 = time.time()
 
-    print(f"\nTraining for {cfg['max_steps']} steps...")
+    print(f"\nTraining from step {step} to {cfg['max_steps']}...")
 
     while step < cfg["max_steps"]:
         epoch += 1
@@ -217,12 +233,8 @@ def main():
             # Forward + backward
             losses = model.training_step(batch)
 
-            # Apply loss weights
-            weighted_loss = (
-                cfg["count_loss_weight"] * losses["total_count_loss"]
-                + cfg["tracker_diff_weight"] * losses["tracker_diffusion_loss"]
-                + cfg["calo_diff_weight"] * losses["calo_diffusion_loss"]
-            )
+            # total_loss is already computed in training_step
+            weighted_loss = losses["total_loss"]
 
             optimizer.zero_grad()
             weighted_loss.backward()
@@ -251,8 +263,12 @@ def main():
                     f"  step {step:>6d} | "
                     f"loss {avg_losses['train/total_loss']:.4f} | "
                     f"count {avg_losses['train/total_count_loss']:.4f} | "
-                    f"trk_diff {avg_losses['train/tracker_diffusion_loss']:.4f} | "
-                    f"cal_diff {avg_losses['train/calo_diffusion_loss']:.4f} | "
+                    f"trk_ar {avg_losses.get('train/tracker_ar_loss', 0):.4f} "
+                    f"(lay={avg_losses.get('train/tracker_layer_loss', 0):.2f} "
+                    f"cont={avg_losses.get('train/tracker_continuous_loss', 0):.2f}) | "
+                    f"cal_ar {avg_losses.get('train/calo_ar_loss', avg_losses.get('train/calo_detector_loss', 0) + avg_losses.get('train/calo_diffusion_loss', 0)):.4f} "
+                    f"(det={avg_losses.get('train/calo_detector_loss', 0):.2f} "
+                    f"pos={avg_losses.get('train/calo_position_loss', avg_losses.get('train/calo_diffusion_loss', 0)):.2f}) | "
                     f"lr {scheduler.get_last_lr()[0]:.2e}"
                 )
                 running_losses = {}
@@ -278,8 +294,8 @@ def main():
                     f"  [VAL] step {step:>6d} | "
                     f"loss {avg_val['val/total_loss']:.4f} | "
                     f"count {avg_val['val/total_count_loss']:.4f} | "
-                    f"trk_diff {avg_val['val/tracker_diffusion_loss']:.4f} | "
-                    f"cal_diff {avg_val['val/calo_diffusion_loss']:.4f}"
+                    f"trk_ar {avg_val.get('val/tracker_ar_loss', 0):.4f} | "
+                    f"cal_ar {avg_val.get('val/calo_ar_loss', avg_val.get('val/calo_detector_loss', 0) + avg_val.get('val/calo_diffusion_loss', 0)):.4f}"
                 )
                 model.train()
 
@@ -306,9 +322,9 @@ def main():
     }, ckpt_path)
     print(f"\nTraining complete. Final checkpoint: {ckpt_path}")
 
-    if use_wandb:
+    if log_backend == "wandb":
         wandb.finish()
-    else:
+    elif log_backend == "tensorboard":
         writer.close()
 
 

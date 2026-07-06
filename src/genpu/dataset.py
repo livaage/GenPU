@@ -17,13 +17,25 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 
+from genpu.detector_geometry import LAYER_MEANS, LAYER_STDS, N_LAYERS
+
+# Global normalization constants for tracker hits: (layer_class, r, phi, z, time)
+# layer_class is discrete (not normalized), r/phi/z/time are normalized
+# KEPT for backward compatibility / eval denormalization of old checkpoints
+TRACKER_MEAN = np.array([0.0, 383.37, 0.0025, 9.53, 112.47], dtype=np.float32)
+TRACKER_STD = np.array([1.0, 312.80, 1.815, 1366.49, 681.99], dtype=np.float32)
+
+# Normalization for calo hits: (eta, phi, log_energy, contrib_frac, detector)
+CALO_MEAN = np.array([0.036, -0.005, -8.037, 0.831, 0.0], dtype=np.float32)
+CALO_STD = np.array([2.367, 1.820, 0.893, 0.314, 1.0], dtype=np.float32)
+
 
 class ParticleHitDataset(Dataset):
     """Stage 2 dataset: per-particle samples with tracker + calo hits.
 
     Each sample is:
         particle_features: (6,) float32 — log_pt, eta, phi, pdg_class, charge, mass
-        tracker_hits: (n_trk, 6) float32 — r, phi, z, time, volume_id, layer_id
+        tracker_hits: (n_trk, 5) float32 — layer_class, r, phi, z, time
         calo_hits: (n_cal, 5) float32 — eta, phi, log_energy, contrib_frac, detector
         n_tracker: int
         n_calo: int
@@ -61,6 +73,7 @@ class ParticleHitDataset(Dataset):
 
         # Load all shards into memory (flat arrays are compact)
         self.particle_features = []
+        self.particle_aux = []
         self.tracker_hits_flat = []
         self.tracker_offsets = []
         self.calo_hits_flat = []
@@ -74,6 +87,10 @@ class ParticleHitDataset(Dataset):
             d = np.load(path)
             n = len(d["particle_features"])
             self.particle_features.append(d["particle_features"])
+            if "particle_aux" in d:
+                self.particle_aux.append(d["particle_aux"])
+            else:
+                self.particle_aux.append(np.zeros((n, 6), dtype=np.float32))
 
             # Shift offsets by cumulative hit counts
             trk_off = d["tracker_offsets"].astype(np.int64) + cumulative_trk
@@ -89,7 +106,8 @@ class ParticleHitDataset(Dataset):
             cumulative_particles += n
 
         self.particle_features = np.concatenate(self.particle_features)
-        self.tracker_hits_flat = np.concatenate(self.tracker_hits_flat) if cumulative_trk > 0 else np.empty((0, 6), dtype=np.float32)
+        self.particle_aux = np.concatenate(self.particle_aux)
+        self.tracker_hits_flat = np.concatenate(self.tracker_hits_flat) if cumulative_trk > 0 else np.empty((0, 5), dtype=np.float32)
         self.calo_hits_flat = np.concatenate(self.calo_hits_flat) if cumulative_cal > 0 else np.empty((0, 5), dtype=np.float32)
 
         # Build global offset arrays (one entry per particle)
@@ -106,21 +124,34 @@ class ParticleHitDataset(Dataset):
 
     def __getitem__(self, idx: int) -> dict[str, torch.Tensor]:
         pf = torch.from_numpy(self.particle_features[idx].copy())
+        pa = torch.from_numpy(self.particle_aux[idx].copy())
 
         # Tracker hits for this particle
         trk_lo = self._trk_offsets[idx]
         trk_hi = self._trk_offsets[idx + 1]
         n_trk = min(int(trk_hi - trk_lo), self.max_tracker_hits)
-        trk = torch.from_numpy(self.tracker_hits_flat[trk_lo:trk_lo + n_trk].copy())
+        trk = self.tracker_hits_flat[trk_lo:trk_lo + n_trk].copy()
+        # Per-layer standardization: each hit's (r, phi, z, time) is normalized
+        # relative to its own layer's mean/std, so the model always sees ~N(0,1).
+        # trk columns: (layer_class, r, phi, z, time)
+        # LAYER_MEANS/STDS order: (r, phi, z, time)
+        if n_trk > 0:
+            layer_idx = trk[:, 0].astype(np.int32).clip(0, N_LAYERS - 1)
+            trk[:, 1:] = (trk[:, 1:] - LAYER_MEANS[layer_idx]) / LAYER_STDS[layer_idx]
+        trk = torch.from_numpy(trk)
 
         # Calo hits for this particle
         cal_lo = self._cal_offsets[idx]
         cal_hi = self._cal_offsets[idx + 1]
         n_cal = min(int(cal_hi - cal_lo), self.max_calo_hits)
-        cal = torch.from_numpy(self.calo_hits_flat[cal_lo:cal_lo + n_cal].copy())
+        cal = self.calo_hits_flat[cal_lo:cal_lo + n_cal].copy()
+        # Normalize continuous dims (skip detector at idx 4)
+        cal[:, :4] = (cal[:, :4] - CALO_MEAN[:4]) / CALO_STD[:4]
+        cal = torch.from_numpy(cal)
 
         return {
             "particle_features": pf,
+            "particle_aux": pa,
             "tracker_hits": trk,
             "calo_hits": cal,
             "n_tracker": n_trk,
@@ -132,13 +163,14 @@ class ParticleHitDataset(Dataset):
         """Pad hits to max in batch, produce masks."""
         bsz = len(batch)
         pf = torch.stack([b["particle_features"] for b in batch])
+        pa = torch.stack([b["particle_aux"] for b in batch])
         n_trk = [b["n_tracker"] for b in batch]
         n_cal = [b["n_calo"] for b in batch]
 
         max_trk = max(n_trk) if max(n_trk) > 0 else 1
         max_cal = max(n_cal) if max(n_cal) > 0 else 1
 
-        trk_padded = torch.zeros(bsz, max_trk, 6)
+        trk_padded = torch.zeros(bsz, max_trk, 5)
         trk_mask = torch.zeros(bsz, max_trk, dtype=torch.bool)
         cal_padded = torch.zeros(bsz, max_cal, 5)
         cal_mask = torch.zeros(bsz, max_cal, dtype=torch.bool)
@@ -155,6 +187,7 @@ class ParticleHitDataset(Dataset):
 
         return {
             "particle_features": pf,
+            "particle_aux": pa,
             "tracker_hits": trk_padded,
             "tracker_mask": trk_mask,
             "calo_hits": cal_padded,

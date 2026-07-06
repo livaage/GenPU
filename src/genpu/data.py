@@ -21,7 +21,7 @@ DATASET_HF_ID = "CERN/ColliderML-Release-1"
 DEFAULT_CACHE_DIR = Path(
     os.environ.get(
         "GENPU_DATA_DIR",
-        os.environ.get("HF_HOME", "/scratch/gpfs/IOJALVO/genpu_cache"),
+        os.environ.get("HF_HOME", "/scratch/gpfs/IOJALVO/lv7805/genpu_cache"),
     )
 )
 

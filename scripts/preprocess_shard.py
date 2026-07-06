@@ -24,7 +24,7 @@ def main():
     parser.add_argument(
         "--output-dir",
         type=str,
-        default="/scratch/gpfs/IOJALVO/genpu_data/preprocessed",
+        default="/scratch/gpfs/IOJALVO/lv7805/genpu_data/preprocessed",
         help="Output directory for .npz files",
     )
     args = parser.parse_args()

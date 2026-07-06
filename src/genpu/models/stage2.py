@@ -1,12 +1,10 @@
 """Stage 2: Per-particle detector response model.
 
-Given a particle's kinematics, generates:
-1. Number of tracker/calo hits (categorical)
-2. Tracker hit features (diffusion)
-3. Calo hit features (diffusion)
-
-Training: jointly optimize hit count CE loss + diffusion MSE loss.
-Generation: predict counts, then run diffusion conditioned on particle.
+Architecture:
+- Particle encoder with vertex features -> embedding
+- Zero-inflated Poisson hit count heads for tracker and calo
+- Tracker: tokenized autoregressive (layer class + binned r, phi, z, time)
+- Calo: tokenized autoregressive (detector code + binned eta, phi, log_energy)
 """
 
 import torch
@@ -14,130 +12,132 @@ import torch.nn as nn
 
 from genpu.models.particle_encoder import ParticleEncoder
 from genpu.models.hit_count_head import HitCountHead
-from genpu.models.hit_denoiser import HitDenoiser
-from genpu.models.diffusion import DiffusionSchedule
+from genpu.models.tracker_ar import TrackerARModel
+from genpu.models.calo_ar import CaloARModel
+from genpu.models.calo_set import CaloSetModel
 
 
 class Stage2Model(nn.Module):
-    """Full Stage 2 model combining encoder, hit counts, and diffusion."""
+    """Stage 2: tokenized AR tracker + {AR or set-prediction} calo."""
 
     def __init__(
         self,
         embed_dim: int = 128,
-        tracker_hit_dim: int = 6,   # r, phi, z, time, volume_id, layer_id
-        calo_hit_dim: int = 5,      # eta, phi, log_energy, contrib_frac, detector
         max_tracker_hits: int = 32,
         max_calo_hits: int = 64,
         n_denoiser_layers: int = 4,
         n_heads: int = 4,
-        diffusion_timesteps: int = 1000,
+        diffusion_timesteps: int = 1000,  # kept for config compatibility
         dropout: float = 0.0,
+        calo_model: str = "ar",  # "ar" | "set"
+        # Legacy params kept for API compatibility
+        calo_hit_dim: int = 5,
     ):
         super().__init__()
 
+        if calo_model not in ("ar", "set"):
+            raise ValueError(f"calo_model must be 'ar' or 'set', got {calo_model!r}")
+        self.calo_model = calo_model
+
         self.encoder = ParticleEncoder(embed_dim=embed_dim)
+
         self.hit_count = HitCountHead(
             embed_dim=embed_dim,
             max_tracker_hits=max_tracker_hits,
             max_calo_hits=max_calo_hits,
         )
 
-        self.tracker_denoiser = HitDenoiser(
-            hit_dim=tracker_hit_dim,
+        self.tracker_ar = TrackerARModel(
             cond_dim=embed_dim,
             model_dim=embed_dim,
             n_layers=n_denoiser_layers,
             n_heads=n_heads,
-            timesteps=diffusion_timesteps,
+            max_hits=max_tracker_hits,
             dropout=dropout,
         )
 
-        self.calo_denoiser = HitDenoiser(
-            hit_dim=calo_hit_dim,
+        calo_cls = CaloARModel if calo_model == "ar" else CaloSetModel
+        # Attribute name kept as `calo_ar` so existing AR checkpoints still load.
+        self.calo_ar = calo_cls(
             cond_dim=embed_dim,
             model_dim=embed_dim,
             n_layers=n_denoiser_layers,
             n_heads=n_heads,
-            timesteps=diffusion_timesteps,
+            max_hits=max_calo_hits,
             dropout=dropout,
         )
-
-        self.schedule = DiffusionSchedule(timesteps=diffusion_timesteps)
 
     def training_step(self, batch: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        """Compute all losses for one training batch.
-
-        Args:
-            batch: from ParticleHitDataset.collate_fn, containing:
-                particle_features: (B, 6)
-                tracker_hits: (B, N_trk, 6)
-                tracker_mask: (B, N_trk)
-                calo_hits: (B, N_cal, 5)
-                calo_mask: (B, N_cal)
-                n_tracker: (B,)
-                n_calo: (B,)
-
-        Returns:
-            dict of loss components + total loss
-        """
         pf = batch["particle_features"]
-        B = pf.shape[0]
+        pa = batch.get("particle_aux")
         device = pf.device
 
-        # Encode particles
-        emb = self.encoder(pf)
+        emb = self.encoder(pf, pa)
 
         # Hit count loss
         count_losses = self.hit_count.loss(emb, batch["n_tracker"], batch["n_calo"])
-
-        # Diffusion losses — only on particles that have hits
         losses = dict(count_losses)
 
-        # Tracker diffusion
+        # ── Tracker: tokenized AR ──
         trk_has_hits = batch["n_tracker"] > 0
         if trk_has_hits.any():
             trk_emb = emb[trk_has_hits]
-            trk_x0 = batch["tracker_hits"][trk_has_hits]
+            trk_hits = batch["tracker_hits"][trk_has_hits]
             trk_mask = batch["tracker_mask"][trk_has_hits]
+            n_trk = batch["n_tracker"][trk_has_hits]
 
-            t = torch.randint(0, self.schedule.timesteps, (trk_emb.shape[0],), device=device)
-            noise = torch.randn_like(trk_x0)
-            trk_xt = self.schedule.q_sample(trk_x0, t, noise)
-            trk_xt = trk_xt * trk_mask.unsqueeze(-1).float()
+            trk_layer_classes = trk_hits[:, :, 0].long()
+            trk_continuous = trk_hits[:, :, 1:]  # per-layer residuals
 
-            noise_pred = self.tracker_denoiser(trk_xt, t, trk_emb, trk_mask)
+            # Sort by physical r (ascending)
+            _lm = self.tracker_ar._layer_means
+            _ls = self.tracker_ar._layer_stds
+            for b in range(trk_continuous.shape[0]):
+                nh = n_trk[b].item()
+                if nh > 1:
+                    lc = trk_layer_classes[b, :nh].clamp(0, 47)
+                    r_phys = trk_continuous[b, :nh, 0] * _ls[lc, 0] + _lm[lc, 0]
+                    sort_idx = r_phys.argsort()
+                    trk_layer_classes[b, :nh] = trk_layer_classes[b, :nh][sort_idx]
+                    trk_continuous[b, :nh] = trk_continuous[b, :nh][sort_idx]
 
-            # MSE loss only on valid (unmasked) positions
-            trk_diff_loss = ((noise_pred - noise) ** 2 * trk_mask.unsqueeze(-1).float()).sum()
-            trk_diff_loss = trk_diff_loss / trk_mask.sum().clamp(min=1)
-            losses["tracker_diffusion_loss"] = trk_diff_loss
+            ar_losses = self.tracker_ar.loss(
+                trk_layer_classes, trk_continuous, trk_emb, trk_mask, n_trk,
+            )
+            losses.update(ar_losses)
         else:
-            losses["tracker_diffusion_loss"] = torch.tensor(0.0, device=device)
+            losses["tracker_layer_loss"] = torch.tensor(0.0, device=device)
+            losses["tracker_continuous_loss"] = torch.tensor(0.0, device=device)
+            losses["tracker_ar_loss"] = torch.tensor(0.0, device=device)
 
-        # Calo diffusion
+        # ── Calo: tokenized AR (sorted by descending logE) ──
         cal_has_hits = batch["n_calo"] > 0
         if cal_has_hits.any():
             cal_emb = emb[cal_has_hits]
-            cal_x0 = batch["calo_hits"][cal_has_hits]
+            cal_hits = batch["calo_hits"][cal_has_hits]  # (B', N, 5) normalized
             cal_mask = batch["calo_mask"][cal_has_hits]
+            n_cal = batch["n_calo"][cal_has_hits]
 
-            t = torch.randint(0, self.schedule.timesteps, (cal_emb.shape[0],), device=device)
-            noise = torch.randn_like(cal_x0)
-            cal_xt = self.schedule.q_sample(cal_x0, t, noise)
-            cal_xt = cal_xt * cal_mask.unsqueeze(-1).float()
+            # AR model needs shower-core-first ordering; set model is
+            # permutation-invariant so ordering is irrelevant.
+            if self.calo_model == "ar":
+                for b in range(cal_hits.shape[0]):
+                    nh = n_cal[b].item()
+                    if nh > 1:
+                        sort_idx = cal_hits[b, :nh, 2].argsort(descending=True)
+                        cal_hits[b, :nh] = cal_hits[b, :nh][sort_idx]
 
-            noise_pred = self.calo_denoiser(cal_xt, t, cal_emb, cal_mask)
-
-            cal_diff_loss = ((noise_pred - noise) ** 2 * cal_mask.unsqueeze(-1).float()).sum()
-            cal_diff_loss = cal_diff_loss / cal_mask.sum().clamp(min=1)
-            losses["calo_diffusion_loss"] = cal_diff_loss
+            calo_losses = self.calo_ar.loss(cal_hits, cal_emb, cal_mask, n_cal)
+            losses.update(calo_losses)
         else:
-            losses["calo_diffusion_loss"] = torch.tensor(0.0, device=device)
+            losses["calo_detector_loss"] = torch.tensor(0.0, device=device)
+            losses["calo_position_loss"] = torch.tensor(0.0, device=device)
+            losses["calo_ar_loss"] = torch.tensor(0.0, device=device)
 
         losses["total_loss"] = (
             losses["total_count_loss"]
-            + losses["tracker_diffusion_loss"]
-            + losses["calo_diffusion_loss"]
+            + losses["tracker_ar_loss"]
+            + losses["calo_ar_loss"]
         )
         return losses
 
@@ -145,49 +145,30 @@ class Stage2Model(nn.Module):
     def generate(
         self,
         particle_features: torch.Tensor,
-        n_steps: int = 50,
+        particle_aux: torch.Tensor | None = None,
+        n_steps: int = 50,  # kept for API compatibility (unused now)
         eta: float = 0.0,
     ) -> dict[str, torch.Tensor]:
-        """Generate detector hits for a batch of particles.
-
-        Args:
-            particle_features: (B, 6)
-            n_steps: DDIM sampling steps (50 is fast, 1000 is full DDPM)
-            eta: DDIM stochasticity
-
-        Returns:
-            dict with generated tracker_hits, calo_hits, counts
-        """
         B = particle_features.shape[0]
         device = particle_features.device
 
-        emb = self.encoder(particle_features)
+        emb = self.encoder(particle_features, particle_aux)
 
         # Sample hit counts
         n_trk, n_cal = self.hit_count.sample(emb)
 
-        # Generate tracker hits
-        max_trk = n_trk.max().item() if n_trk.max() > 0 else 1
+        # ── Tracker ──
+        trk_out, trk_layers = self.tracker_ar.generate(emb, n_trk)
+        max_trk = trk_out.shape[1]
         trk_mask = torch.arange(max_trk, device=device).unsqueeze(0) < n_trk.unsqueeze(1)
-        trk_hits = self.schedule.sample_loop(
-            self.tracker_denoiser,
-            (B, max_trk, 6),
-            emb, trk_mask,
-            n_steps=n_steps, eta=eta,
-        )
 
-        # Generate calo hits
-        max_cal = n_cal.max().item() if n_cal.max() > 0 else 1
+        # ── Calo ──
+        cal_hits = self.calo_ar.generate(emb, n_cal)
+        max_cal = cal_hits.shape[1]
         cal_mask = torch.arange(max_cal, device=device).unsqueeze(0) < n_cal.unsqueeze(1)
-        cal_hits = self.schedule.sample_loop(
-            self.calo_denoiser,
-            (B, max_cal, 5),
-            emb, cal_mask,
-            n_steps=n_steps, eta=eta,
-        )
 
         return {
-            "tracker_hits": trk_hits,
+            "tracker_hits": trk_out,
             "tracker_mask": trk_mask,
             "calo_hits": cal_hits,
             "calo_mask": cal_mask,

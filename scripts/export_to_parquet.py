@@ -5,7 +5,7 @@ Run this on a node with internet/HF cache access. The resulting files can be
 loaded directly with pyarrow on GPU nodes without network.
 
 Output structure:
-    /scratch/gpfs/IOJALVO/genpu_data/
+    /scratch/gpfs/IOJALVO/lv7805/genpu_data/
         particles/event_{event_id}.parquet
         tracker_hits/event_{event_id}.parquet
         calo_hits/event_{event_id}.parquet
@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from genpu.data import load_from_hf
 
-OUTPUT_DIR = Path("/scratch/gpfs/IOJALVO/genpu_data")
+OUTPUT_DIR = Path("/scratch/gpfs/IOJALVO/lv7805/genpu_data")
 SUBSETS = ["particles", "tracker_hits", "calo_hits"]
 
 for name in SUBSETS:

@@ -5,8 +5,8 @@
 #SBATCH --constraint=gpu80
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=32G
-#SBATCH --output=/scratch/gpfs/IOJALVO/genpu_data/logs/eval_stage2_%j.out
-#SBATCH --error=/scratch/gpfs/IOJALVO/genpu_data/logs/eval_stage2_%j.err
+#SBATCH --output=/scratch/gpfs/IOJALVO/lv7805/genpu_data/logs/eval_stage2_%j.out
+#SBATCH --error=/scratch/gpfs/IOJALVO/lv7805/genpu_data/logs/eval_stage2_%j.err
 
 # Evaluate Stage 2 model.
 #
@@ -18,11 +18,12 @@
 
 export MAMBA_ROOT_PREFIX='/scratch/gpfs/IOJALVO/gnn-tracking/object_condensation/micromamba'
 export MAMBA_EXE='/home/lv7805/bin/micromamba'
+export WANDB_MODE=offline
 
 cd /home/lv7805/genpu
 
 # Default to latest checkpoint
-CKPT=${CKPT:-$(ls -t /scratch/gpfs/IOJALVO/genpu_data/checkpoints/stage2/*/checkpoint_final.pt 2>/dev/null | head -1)}
+CKPT=${CKPT:-$(ls -t /scratch/gpfs/IOJALVO/lv7805/genpu_data/checkpoints/stage2/*/checkpoint_final.pt 2>/dev/null | head -1)}
 
 if [ -z "$CKPT" ]; then
     echo "No checkpoint found. Set CKPT env var."
@@ -30,8 +31,8 @@ if [ -z "$CKPT" ]; then
 fi
 
 echo "Evaluating: $CKPT"
-$MAMBA_EXE run -n genpu python scripts/eval_stage2.py \
+$MAMBA_EXE run -n genpu2 python scripts/eval_stage2.py \
     --checkpoint "$CKPT" \
     --n_samples 10000 \
     --n_steps 50 \
-    --eval_shards 9
+    --eval_shards 0
