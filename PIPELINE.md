@@ -1,5 +1,11 @@
 # PIPELINE — what the code ACTUALLY does
 
+> **Handover note (2026-11-28).** Still the most reliable description of the code. Known stale points:
+> §5 maps tracker v3 to `models/tracker_ar.py` (it is `models/tracker_module_ar.py`; `tracker_ar.py` holds
+> the shared binning helpers); §5 says A-prime has no trained model (trained 2026-09-28); gap 3d is
+> answered by EM/2026-09-07-calo-energy-pos-mechanism-CONFIRMED; gap 4b's revisit trigger (cell
+> projection) has fired. Script paths changed in the reorg: [archive/README.md](archive/README.md).
+
 _Derived by reading the code, not the plan. Last verified 2026-08-24 against commit `6b18b19`._
 
 **Why this file exists.** On 2026-08-24 a single session found four wrong recorded assumptions, two

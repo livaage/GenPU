@@ -1,5 +1,9 @@
 # Tracker head — full-event gate: what we tried
 
+> **Handover note (2026-11-28).** Accurate for the v1 tracker. Superseded since: v3 surface-local +
+> scheduled sampling reaches honest gate 0.61 (0.617 held-out), and the "count head undercounts pions"
+> finding was a normalisation mismatch (fixed 2026-08-10). Current state: [HANDOVER.md](HANDOVER.md) §3.1.
+
 **Status:** honest full-event generator (all species, all fragments, **no truth hit-counts** — the
 count head produces them). Two-sample event gate (MLP on per-event features, rank-AUC, 0.5 = perfect):
 - **base-8 gate: 0.77** · rich/tail-aware gate: 0.86 · count head matches n_hits (median 2, mean 4.53).

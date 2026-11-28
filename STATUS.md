@@ -1,19 +1,30 @@
-# STATUS — GenPU tracker
+# STATUS — GenPU (tracker + calo)
 
 Rolling state. Append-only detail lives in `experiment-memory/`. See also `TRACKER_GATE_FINDINGS.md`.
 
-_Last updated: 2026-09-29_
+> **Handover note (2026-11-28).** For the reconciled current state, start with
+> [HANDOVER.md](HANDOVER.md). This file is the research log as it stood on 2026-09-29; several of
+> its sections are stale, and HANDOVER.md §7 lists which. Script paths changed in the reorg:
+> [archive/README.md](archive/README.md).
+
+_Last updated: 2026-09-29 (Current best corrected 2026-11-28)_
 
 ## Current best
 - **Tracker: v3 surface-local + scheduled sampling BEATS the v1 deliverable.** Honest full-event
-  gate, all charged species [e±,π±,p,μ±], shards 0-2 (like-for-like vs the 0.77): **AUC 0.61** vs v1
-  **0.77**. Ckpt `checkpoints/tracker/surface_ms_v3_ss/checkpoint_050000`; count
-  `count_head_d0_selfnorm.pt`. See
+  gate, all charged species [e±,π±,p,μ±]: **AUC 0.61** vs v1 **0.77**, scored on shard 0, which is a
+  TRAINING shard (slice built from shards 0-2). Held-out metric suite on shard 5: **0.617**. Like-for-like
+  vs v1 is not verified: v1 was never re-run through the current gate. Ckpt
+  `checkpoints/tracker/surface_ms_v3_ss/checkpoint_050000`; count `count_head_d0_selfnorm.pt`. See
   [2026-08-10 all-species](experiment-memory/2026-08-10-all-species-v3-ss-beats-deliverable.md).
 - Pion-only honest gate **0.596** (surface_pion_v3_ss). Progression (honest): v1 0.77 → v3-ms 0.61.
 - **Count head**: self-normalizing fix (`count_head_d0_selfnorm.pt`); "undercount" was a norm mismatch.
+  Now reproducible: `jobs/tracker/count_head.sh` (the trainer bakes the normalisation).
+- **Calo** (all 17 species, held-out shard 5, snapped to ODD cells, 1 seed each): baseline
+  `multispecies_v2_s0` 0.945; A-prime self-only `ms_aprime_selfonly_s0` **0.905**; A-prime cross
+  `ms_aprime_cross_s0` 0.936 merged / **0.787** with the collision resolver (diagnostic; whether the
+  resolver is acceptable is open). See [2026-09-29](experiment-memory/2026-09-29-calo-aprime-collision-resolver-recovers-full-gate.md).
 - **Documented v1 deliverable** (separate setup): multispecies honest full-event gate **0.77** (base-8),
-  ckpt `multispecies_vertex_512bin/checkpoint_070000`. Not yet re-contested by v3 (v3 is pion-only so far).
+  ckpt `multispecies_vertex_512bin/checkpoint_070000`.
 
 ## SUBSYSTEM VISIBILITY (2026-08-24) — read before any incidence / cross-subsystem work
 [Census entry](experiment-memory/2026-08-24-subsystem-visibility-census.md) ·

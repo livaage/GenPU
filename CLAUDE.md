@@ -1,8 +1,12 @@
 # GenPU — project guide for Claude
 
-Full-event pileup **generator** for the ColliderML detector (tracker + calorimeter),
-trained on single min-bias (pileup-only, PU0) events. Two-stage: particle-level
-generation → per-particle detector hits (tracker AR head + calo flow-matching head).
+Pileup **generator** project for the ColliderML detector (tracker + calorimeter), trained on single
+min-bias (pileup-only, PU0) events. What exists today is per-particle detector response GIVEN TRUTH
+PARTICLES (tracker AR head + calo flow-matching head); there is no particle-level (Stage-1) generator
+yet. Humans: start with [README.md](README.md) and [HANDOVER.md](HANDOVER.md).
+
+Paths: every default comes from `GENPU_DATA` / `HF_HOME` ([src/genpu/paths.py](src/genpu/paths.py),
+[jobs/env.sh](jobs/env.sh)); the Della values below are those defaults. Submit jobs from the repo root.
 
 ## Environment
 
@@ -66,6 +70,13 @@ Flat arrays + offsets (CSR-style; hit `i` of particle `p` is `flat[offset[p]:off
 
 ## Models
 
+- **Tracker v3 (current)** — [src/genpu/models/tracker_module_ar.py](src/genpu/models/tracker_module_ar.py)
+  + [tracker_module_model.py](src/genpu/models/tracker_module_model.py): surface-local module token
+  (one of ~18.8k `(volume, layer, surface)` modules) + per-module standardised residuals, trained with
+  scheduled sampling ([scripts/tracker/train_tracker_module.py](scripts/tracker/train_tracker_module.py)).
+  NOTE: `tracker_ar.py` (v1) also holds binning helpers v3 imports — do not remove it.
+- **Calo (current)** — [src/genpu/flow/calo_flow.py](src/genpu/flow/calo_flow.py) (GlobalHead / PointCFM /
+  EnergyHead, optional A-prime set attention), [scripts/calo/train_calo_flow.py](scripts/calo/train_calo_flow.py).
 - **Tracker v1** — [src/genpu/models/tracker_ar.py](src/genpu/models/tracker_ar.py): tokenized
   autoregressive hit generator. Predicts `layer_class (48) + per-layer-standardized residual bins
   (r,φ,z 512-bin, time 64-bin)`, inner→outer. Flags: `use_vertex`, `use_helix`, `use_mom_feat`,
@@ -80,9 +91,12 @@ Flat arrays + offsets (CSR-style; hit `i` of particle `p` is `flat[offset[p]:off
 
 Quality metric is a **two-sample event gate**: an MLP classifier separating generated vs real
 events on per-event features (rank-AUC; **0.5 = indistinguishable**, 1.0 = trivially separable).
-`scripts/baselines/tracker_v1/tracker_honest_gate.py`. Current honest tracker: **base-8 gate 0.77**. See
-[TRACKER_GATE_FINDINGS.md](TRACKER_GATE_FINDINGS.md) for the open drift problem and the
-surface-representation lever.
+Tracker: [scripts/tracker/tracker_honest_gate_module.py](scripts/tracker/tracker_honest_gate_module.py)
+(v3) and the held-out suite [scripts/tracker/tracker_metrics.py](scripts/tracker/tracker_metrics.py).
+Current honest tracker gate **0.61** (shard 0, a training shard) / **0.617** held-out (shard 5), vs v1
+0.77 ([scripts/baselines/tracker_v1/tracker_honest_gate.py](scripts/baselines/tracker_v1/tracker_honest_gate.py)).
+Calo: [scripts/calo/calo_metrics.py](scripts/calo/calo_metrics.py) with `--max_cells 4096 --snap_cells`.
+Current state per component: [HANDOVER.md](HANDOVER.md) §3.
 
 ## Working conventions
 
