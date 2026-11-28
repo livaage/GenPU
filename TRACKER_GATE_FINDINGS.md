@@ -13,7 +13,7 @@ carried momentum. We have been on `layer_class(48) + per-layer-standardized resi
 (git history confirms: `abspos` was only ever an *input*; `use_helix` z is still a deviation; v2's
 "learned position" reuses the residual head verbatim). **We never adopted the paper's representation.**
 
-**Data check on ColliderML (1 shard, 4000 events, 6.7M hits — [scripts/check_surface_granularity.py](scripts/check_surface_granularity.py)):**
+**Data check on ColliderML (1 shard, 4000 events, 6.7M hits — [archive/analysis/tracker/check_surface_granularity.py](archive/analysis/tracker/check_surface_granularity.py)):**
 `surface_id` is present in the source (dropped at preprocessing). The module key is the
 `(volume,layer,surface)` composite (surface_id is reused across layers):
 
@@ -36,7 +36,7 @@ for pinning the surface sequence, so this is "paper representation *minus* the m
 cost of that omission is unknown (but see the transition-entropy result below — geometry alone
 already pins it hard).
 
-**Pre-build tests — BOTH PASS ([scripts/tracker_surface_prebuild.py](scripts/tracker_surface_prebuild.py), 3000 events, 5M hits):**
+**Pre-build tests — BOTH PASS ([archive/analysis/tracker/tracker_surface_prebuild.py](archive/analysis/tracker/tracker_surface_prebuild.py), 3000 events, 5M hits):**
 - **Local coords are bounded everywhere.** Within-module spread broken down by volume: `std_r`
   0.6–45 mm, in-plane 5–50 mm; **0/18,824 modules exceed 100 mm.** No per-volume frame needed —
   raw `(x−x̄, y−ȳ, z−z̄)` local coords work detector-wide. (The ~500 mm p99 tail reported in an
@@ -68,12 +68,12 @@ viability is confirmed.
 
 **Preprocessing IMPLEMENTED + verified (prototype scale).** Self-contained, reads raw source
 (stage2 already dropped `surface_id`+`x,y`), does NOT touch the shared stage2/calo/count pipeline:
-- [scripts/build_module_geometry.py](scripts/build_module_geometry.py) → `module_geometry.npz`:
+- [scripts/data/build_module_geometry.py](scripts/data/build_module_geometry.py) → `module_geometry.npz`:
   the module vocabulary (18,824 modules) + per-module local frame (mean/std of x,y,z,time). The
   surface-granular analogue of `detector_geometry.LAYER_GEOMETRY`.
 - [src/genpu/module_geometry.py](src/genpu/module_geometry.py): loader/lookup (`to_index`,
   `local_residual`, `to_physical`) — the module analogue of `detector_geometry.py`.
-- [scripts/build_tracker_surface_slice.py](scripts/build_tracker_surface_slice.py): per-particle
+- [scripts/data/build_tracker_surface_slice.py](scripts/data/build_tracker_surface_slice.py): per-particle
   slice `[module_index, x_res, y_res, z_res, time_res]`, same 7-feature conditioning contract as
   `build_tracker_slice.py`, sorted inner→outer.
 - **Verified**: local-frame round-trip max err 7.6e-6 mm; module↔layer_class consistent; local
@@ -90,12 +90,12 @@ viability is confirmed.
   ~5.5× fewer output params than flat) — plus local Cartesian `x/y/z`(512-bin)+`time`(64-bin) heads
   over the bounded module frame. Decoder/conditioning mirror v1. Two-stage generation (layer→mask→
   surface→local→`to_physical`). 1.38M params (v1 ~1.0M). Hierarchy/mask/index-maps from
-  `ModuleGeometry.build_hierarchy()`. Test [scripts/test_tracker_module_ar.py](scripts/test_tracker_module_ar.py):
+  `ModuleGeometry.build_hierarchy()`. Test [scripts/tracker/test_tracker_module_ar.py](scripts/tracker/test_tracker_module_ar.py):
   init losses correct (layer CE≈ln48), surface masking verified, generation always a clean
   (layer,slot)→module round-trip. Design note: pion local time std≈0.05 → time near-constant per module.
 - **Trained + gated (RESULT, 2026-08).** v3 wrapper [tracker_module_model.py](src/genpu/models/tracker_module_model.py),
-  trainer [train_tracker_module.py](scripts/train_tracker_module.py), gate adapter
-  [tracker_honest_gate_module.py](scripts/tracker_honest_gate_module.py). Trained 60k steps on
+  trainer [train_tracker_module.py](scripts/tracker/train_tracker_module.py), gate adapter
+  [tracker_honest_gate_module.py](scripts/tracker/tracker_honest_gate_module.py). Trained 60k steps on
   `surface_pion.npz` (ckpt `surface_pion_v3/checkpoint_060000`); losses layer 3.67→0.35, surf 5.6→1.7,
   cont 5.24→3.2.
   - **MATCHED comparison (same pion slice, current code, 60k steps, TRUTH-count gate, both plain):**
@@ -210,6 +210,6 @@ smearing** — training on `true_x/y/z` + parametric smearing would change nothi
   capability). Revisit the drift only via lever #1 (transverse anchor) or #4 (reco-level eval to check
   it even matters) if the two-sample gate becomes the binding constraint.
 - Model code: `use_mom_feat` / `use_helix` / `seed_weight` / `jitter` flags live in
-  `src/genpu/models/tracker_ar.py` + `scripts/train_tracker.py`. Best honest checkpoint = the original
+  `src/genpu/models/tracker_ar.py` + `scripts/baselines/tracker_v1/train_tracker.py`. Best honest checkpoint = the original
   `multispecies_vertex_512bin/checkpoint_070000` (0.77); `multispecies_momfeat` is equivalent (0.79) and
   physically cleaner (z_resid perfect).

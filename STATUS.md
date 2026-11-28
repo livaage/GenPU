@@ -17,7 +17,7 @@ _Last updated: 2026-09-29_
 
 ## SUBSYSTEM VISIBILITY (2026-08-24) — read before any incidence / cross-subsystem work
 [Census entry](experiment-memory/2026-08-24-subsystem-visibility-census.md) ·
-`scripts/subsystem_visibility.py` · real data, no model.
+`archive/analysis/calo/subsystem_visibility.py` · real data, no model.
 - **The tracker has the SAME missing-incidence hole as the calo, and it is bigger.** Both slice
   builders filter to `n >= 1` (`build_count_slice_stage2.py:24`, `build_tracker_slice.py --min_hits`)
   and `CountHead` is a categorical over **1..48**, so it structurally cannot emit zero. Tracker
@@ -211,7 +211,7 @@ reference; v2 gates 3D re-attributed showers (19.8 cells) against a v2 reference
 
 ## CALO IS TWO DETECTORS AND THE DEPTH AXIS CANNOT SAY WHICH (2026-08-27)
 [Entry](experiment-memory/2026-08-27-calo-ecal-hcal-step-vs-shower-physics.md) ·
-`scripts/calo_section_split.py` · job 13033802 · real data, no model.
+`archive/analysis/calo/calo_section_split.py` · job 13033802 · real data, no model.
 
 ECAL (dets 9,10,11) = **71.5%** of energy at 5.050 mm layer pitch; HCAL (12,13,14) = **28.5%** at
 51.000 mm, with a PHYSICAL GAP between them (barrel 228->388 mm, endcap 227->435 mm). Mean cell
@@ -236,7 +236,7 @@ surface-local change (matched pion gate 0.9996 -> 0.80). The `calo_rz` sidecar a
 
 ## CALO COHERENCE IS HADRON-ONLY (2026-08-27)
 [Entry](experiment-memory/2026-08-27-calo-coherence-is-hadron-only.md) ·
-`scripts/calo_shower_coherence.py` · job 13033389 · both v2 checkpoints.
+`scripts/calo/calo_shower_coherence.py` · job 13033389 · both v2 checkpoints.
 
 Two-point energy correlation, each side's one-point profile removed, vs a within-shower null.
 Synthetic references: coherent **2.10**, one-point-only **0.90**; xi estimator FLOOR **+0.117**.
@@ -323,7 +323,7 @@ joint mechanism, and the copula half is the bigger half.
 
 ## CALO: THE FLOOR PILE DOES NOT EXIST, AND ENERGY IS BLIND TO POSITION (2026-08-27)
 [Entry](experiment-memory/2026-08-27-calo-energy-position-coupling-and-the-floor-that-isnt.md) ·
-`scripts/calo_energy_position_coupling.py` · job 13032162 · real data + both v2 checkpoints.
+`scripts/calo/calo_energy_position_coupling.py` · job 13032162 · real data + both v2 checkpoints.
 
 **READ BEFORE ANY FURTHER `frac_near_floor` WORK.** Two facts overturn the premise of the whole
 August energy thread:
@@ -363,7 +363,7 @@ edge by `s_rest`) disappears; put position into `self.net`, absolute depth first
 
 ## CALO GATE DECOMPOSED (2026-08-25) — the defect is DEPENDENCE, and `frac_near_floor` is NOT fixed
 [Entry](experiment-memory/2026-08-25-calo-gate-joint-structure-decomposed.md) ·
-`scripts/calo_gate_diagnose.py` · `calo_metrics.py --dump_features` · job 12930682, both e± v2 seeds.
+`scripts/calo/calo_gate_diagnose.py` · `calo_metrics.py --dump_features` · job 12930682, both e± v2 seeds.
 
 The 2026-08-24 line "per-feature AUCs alone will not say what to fix" is now resolved, and it
 reverses the entry above it.
@@ -706,7 +706,7 @@ unbounded mixture. Backward compatible (absent -> inf -> old behaviour). No retr
 
 ## CALO CELL GRID (2026-09-15) — ECAL endcap SOLVED and analytic; HCAL open
 [Entry](experiment-memory/2026-09-15-calo-cell-grid-ecal-solved-hcal-open.md) ·
-`scripts/calo_cell_grid_derive.py` · job 13921623 · 5 shards x 7k events = 190M cell-hits · real data.
+`scripts/calo/calo_cell_grid_derive.py` · job 13921623 · 5 shards x 7k events = 190M cell-hits · real data.
 
 **Cell ids are genuinely absent, not dropped by us** — verified against our shard, the README schema,
 the SOURCE parquet via HF datasets-server, and two other calo configs; the HF repo holds no geometry
@@ -924,7 +924,7 @@ commit `2604c3f` · jobs 14615599/14616716 (reproduce 13978193) · 60k, seed 0, 
   conditioned on `n_hits >= 1` (only **40.4%** leave a hit). Blocks an honest full-event gate on both.
   Now the cheapest open item: the 3-way outcome is **94% predictable** from truth kinematics and the
   residual ~5% is the conversion coin flip, which the generator should sample. Existing calo logistic
-  probe already gets AUC 0.897 (`scripts/calo_incidence_probe.py`).
+  probe already gets AUC 0.897 (`archive/analysis/calo/calo_incidence_probe.py`).
   See [census](experiment-memory/2026-08-24-subsystem-visibility-census.md).
 - **Stage2 cannot rebuild the parent->child graph** — `particle_aux` carries `parent_id` but the
   particle's own id is never written (`preprocessing.py:233`). One-line fix; unlocks
@@ -995,7 +995,7 @@ and [the log_n result](experiment-memory/2026-08-14-energy-head-logn-PARTIAL.md)
 
 ## THE ENERGY-HEAD TARGET IS NOW PRECISE (2026-08-16) — p(floor | n) at small n
 [Entry](experiment-memory/2026-08-16-floor-iid-test-FALSIFIED-and-n-dependence.md) · job 12470841 ·
-`scripts/calo_floor_dispersion.py`. The Aug-14 multiplicity diagnosis was right in MECHANISM and
+`archive/analysis/calo/calo_floor_dispersion.py`. The Aug-14 multiplicity diagnosis was right in MECHANISM and
 wrong in TARGET. It is not "tell the energy head n" (`--energy_glob_idx 1`, worth 0.618 → 0.574);
 it is that **p(floor) must be an explicit, strongly NON-LINEAR function of n**:
 - **e±: the entire error is at n = 1.** Real p(floor) **0.011** (e−) / 0.009 (e+), generated

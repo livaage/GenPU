@@ -14,7 +14,7 @@ import os
 from pathlib import Path
 import numpy as np
 
-_DEFAULT = "/scratch/gpfs/IOJALVO/lv7805/genpu_data/module_geometry.npz"
+_DEFAULT = os.path.join(os.environ.get("GENPU_DATA", "/scratch/gpfs/IOJALVO/lv7805/genpu_data"), "module_geometry.npz")
 
 
 def module_composite(vol, layer, surface):

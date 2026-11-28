@@ -62,7 +62,7 @@ Flat arrays + offsets (CSR-style; hit `i` of particle `p` is `flat[offset[p]:off
 `/scratch/gpfs/IOJALVO/lv7805/genpu_data/tracker_slice/*.npz` — e.g. `multispecies.npz`
 (all species), `primary.npz` / `secondary.npz` (truth-flag population split), `pion.npz`,
 `v2_pion.npz`. Each carries `cont_mean`/`cont_std` normalization. Built by
-[scripts/build_tracker_slice.py](scripts/build_tracker_slice.py).
+[scripts/baselines/tracker_v1/build_tracker_slice.py](scripts/baselines/tracker_v1/build_tracker_slice.py).
 
 ## Models
 
@@ -70,17 +70,17 @@ Flat arrays + offsets (CSR-style; hit `i` of particle `p` is `flat[offset[p]:off
   autoregressive hit generator. Predicts `layer_class (48) + per-layer-standardized residual bins
   (r,φ,z 512-bin, time 64-bin)`, inner→outer. Flags: `use_vertex`, `use_helix`, `use_mom_feat`,
   `seed_weight`, `jitter`.
-- **Tracker v2** — [src/genpu/models/tracker_state_ar.py](src/genpu/models/tracker_state_ar.py):
+- **Tracker v2** — [archive/src/genpu/models/tracker_state_ar.py](archive/src/genpu/models/tracker_state_ar.py):
   adds a supervised direction state + a STOP head (no truth `n_hits`). Same residual position head.
 - **Wrapper/trainer**: [tracker_model.py](src/genpu/models/tracker_model.py),
-  [scripts/train_tracker.py](scripts/train_tracker.py). Count head:
+  [scripts/baselines/tracker_v1/train_tracker.py](scripts/baselines/tracker_v1/train_tracker.py). Count head:
   [src/genpu/models/count_head.py](src/genpu/models/count_head.py).
 
 ## Evaluation
 
 Quality metric is a **two-sample event gate**: an MLP classifier separating generated vs real
 events on per-event features (rank-AUC; **0.5 = indistinguishable**, 1.0 = trivially separable).
-`scripts/tracker_honest_gate.py`. Current honest tracker: **base-8 gate 0.77**. See
+`scripts/baselines/tracker_v1/tracker_honest_gate.py`. Current honest tracker: **base-8 gate 0.77**. See
 [TRACKER_GATE_FINDINGS.md](TRACKER_GATE_FINDINGS.md) for the open drift problem and the
 surface-representation lever.
 

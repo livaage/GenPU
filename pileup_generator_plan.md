@@ -264,7 +264,7 @@ which is fine-tuned last, not learned first.
   (gen emits ~1e-9 GeV cells) — the predicted floor point-mass problem. FIX BEFORE PROCEEDING:
   model per-cell energy with an explicit floor (censored/clamped likelihood or at-floor
   Bernoulli), not unconstrained continuous fractions. Then repeat on hadrons (the real test).
-  Code: scripts/build_calo_slice.py, src/genpu/flow/calo_flow.py, train/eval_calo_flow.py.
+  Code: archive/superseded/build_calo_slice.py, src/genpu/flow/calo_flow.py, train/eval_calo_flow.py.
 - **HADRON RESULT (charged pions, 2.5M showers, 15.6 pts/shower, spread 2-3x photons):**
   approach holds on the hard case. Localization matched (d_eta/d_phi std 1.06/1.18,
   W=0.03/0.06), width matched (1.77 vs 1.77), total-E W=0.13. Per-particle conditioning
@@ -358,7 +358,7 @@ which is fine-tuned last, not learned first.
 
 ### M0 decay characterization (data finding — reshapes the decay-injection plan)
 
-Ran scripts/analyze_decays.py on pu0 truth (3000 events, 2.6M particles):
+Ran archive/dead/analyze_decays.py on pu0 truth (3000 events, 2.6M particles):
 - **91.6% of particles are secondaries** (have a parent / not primary). Only ~8% primaries.
 - Secondary production radius spans the whole detector (median 366mm, out to 3.4m); only
   ~17% prompt (r<1mm), ~82% displaced (r>20mm).

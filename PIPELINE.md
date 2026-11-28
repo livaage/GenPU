@@ -111,7 +111,7 @@ contributors appears 3 times, each carrying that particle's share. Mean 1.206 co
 **v2 column order is (d_eta, d_phi, depth, log_e).** Energy is the LAST column, never index 2 — index 2 is DEPTH. Two scripts have already been caught reading `[:, 2]` as energy (`train_calo_flow.py`, fixed 2026-08-24; `calo_metrics.py --logE_max_slice`, fixed 2026-08-25), and neither failure was loud: one bounds the energy head by a millimetre, the other by a depth. Read the last column.
 
 **THE CALORIMETER IS TWO DETECTORS, and `depth` cannot say which** (measured 2026-08-27, job
-13033802, `scripts/calo_section_split.py`):
+13033802, `archive/analysis/calo/calo_section_split.py`):
 
 | region | det | depth p1..p99 (mm) | `<logE>` | layer pitch | E frac | cells (e±) |
 |---|---|---|---|---|---|---|

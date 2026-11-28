@@ -33,10 +33,11 @@ notebooks/*.html
 # Plots (regenerated from scripts)
 plots/
 
-# Logs
+# Logs (logs/ itself is kept so Slurm can open --output=logs/... in a fresh clone)
 *.log
 slurm-*.out
-logs/
+logs/*
+!logs/.gitkeep
 
 # OS
 .DS_Store

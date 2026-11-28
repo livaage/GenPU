@@ -74,7 +74,7 @@ already built run on each generated secondary.
 
 ### DATA VERDICT: Option C is forced (photon-conversion cross-check)
 
-scripts/analyze_conversions.py (3000 events, 362k photons) resolved B-vs-C empirically:
+scripts/spikes/cascade/analyze_conversions.py (3000 events, 362k photons) resolved B-vs-C empirically:
 - Photons only ever have e± daughters (any_daughter_frac == conv_frac in every energy
   bin). Conversion is characterisable/learnable: conv_r median 515mm (broad, material),
   e+e- energy split 0.71+-0.15 (asymmetric Beta-like).
@@ -109,13 +109,13 @@ Split by detector because the two have very different cascade character:
 Tiny cond-only models (conditioned only on the primary's [log_E, eta, vr, vz],
 the noise-free input) generate the secondary-production process; held-out marginals:
 
-**Photon conversions (clean QED)** — scripts/conversion_spike.py, 2.4M photons:
+**Photon conversions (clean QED)** — scripts/spikes/cascade/conversion_spike.py, 2.4M photons:
 - convert fraction 61.5% -> 61.5%; log conv_r mean/std 6.07/1.03 matched.
 - e-split 0.711 -> 0.678 (slightly soft — clamped Gaussian on a bounded var; Beta fixes).
 - reproduces the 89%->10% convert-vs-energy curve (the tracker-vs-calo split) from
   conditioning alone.
 
-**Nuclear interactions (messy hard case)** — scripts/nuclear_spike.py, 2.65M pions:
+**Nuclear interactions (messy hard case)** — scripts/spikes/cascade/nuclear_spike.py, 2.65M pions:
 - interact fraction 43.8% -> 43.9%; log int_r 5.71/1.13 matched.
 - MULTIPLICITY (the new variable-count challenge) matched mean AND bin-by-bin
   (m=1..4: 39/21/12/8% truth vs 38/21/13/8% gen) via a categorical head.
@@ -131,7 +131,7 @@ through the tracker response head and gate at hit level.
 
 ## 3c. TRACKER-CASCADE LOOP CLOSED (conversions) — generated cascade -> right HITS
 
-scripts/tracker_cascade_loop.py: for converting photons, run a multi-species
+scripts/spikes/cascade/tracker_cascade_loop.py: for converting photons, run a multi-species
 tracker head (e/pi/p/mu, 100k) on TRUTH e± vs GENERATED e± (conversion model +
 collinear kinematics), compare resulting tracker hits (both through the same head,
 so differences = cascade quality only):
