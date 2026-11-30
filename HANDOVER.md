@@ -1,334 +1,401 @@
-# GenPU handover — research state as of 2026-11-28
+# GenPU handover
 
-For whoever continues this work. [README.md](README.md) covers setup, data and how to rerun things;
-this document covers **where the research stands**:
+This document is for whoever continues the project. It covers where the research stands, what has
+been tried and why it failed, and what to do next. [README.md](README.md) covers setup, data, and
+how to rerun the models.
 
-1. what the project is trying to do and how it is measured;
-2. how it got here;
-3. the current state of each component;
-4. what failed, and why;
-5. the bugs that already produced wrong results once;
-6. what to do next;
-7. which documents to trust.
-
-Citations:
-- "EM/…" means a file in `experiment-memory/`. Entries are dated and append-only, so a later entry can overturn an earlier one; this document follows the latest.
-- Paths inside entries predate the 2026-11-28 reorganisation. [archive/README.md](archive/README.md) maps old paths to new ones.
-- Gate AUCs: 0.5 is perfect, lower is better.
+**Citations.** "EM: *name*" refers to `experiment-memory/*-name.md`. Those entries are append-only,
+so a later entry can overturn an earlier one. Where they disagree, this document follows the
+latest. Paths inside the entries predate the repository reorganisation; [archive/README.md](archive/README.md)
+maps old paths to new ones.
 
 ---
 
-## 0. The short version
+## 0. Summary
 
-- **What exists:** per-particle detector response given *truth* particles.
-  - Tracker: tokenised autoregressive model over detector modules.
-  - Calorimeter: flow-matching point cloud, snapped to ODD cells.
-  - Both condition on the full Geant4 particle list, secondaries included.
-  - There is no particle-level (Stage-1) generator, no tracker–calo coupling and no full-event assembly yet.
-- **Best numbers:**
-  - Tracker honest gate: 0.61, down from 0.77 for v1. 0.617 held-out.
-  - Calo all-species gate: 0.90–0.94. 0.79 with an attention model plus a collision resolver whose legitimacy is an open decision.
-- **The three most valuable next steps**, as the documents rank them:
-  1. Calo: decide on or replace the A-prime collision resolver (§6.1).
-  2. Tracker: rotate the v3 module frame so generated hits stay on the silicon plane (§6.2).
-  3. Wire the already-trained incidence head into both subsystems (§6.3).
-- **Before trusting any number, read §5.** At least five results in this project's history were artefacts of joins, sort order, wrap-around or normalisation bugs.
-
----
-
-## 1. Goal and how it is measured
-
-**Goal** (`pileup_generator_plan.md`, "Goal"):
-- **Input:** generator-level min-bias particles.
-- **Output:** tracker hits plus calorimeter cell deposits, at hit level, for overlay onto hard-scatter events.
-- **Pileup:** enters only by superposing K ~ Poisson(μ) PU0 vertices.
-- **Training data:** the pre-simulated ColliderML `pileup_only_pu0` sample. No new Geant4 production. "Single-particle" samples are isolated-particle slices made by truth association.
-
-**What it is today** (PIPELINE.md §0, §7 gap 4a): detector response *given a truth particle list*.
-- PIPELINE.md says the gate numbers "are honest for that object and only that object. Do not report them as fast-simulation performance."
-- A fast-sim claim needs the cascade generator (§3.5). About 73% of particles are non-primary.
-
-**The acceptance gate.** ACTS reco-level validation was deferred (plan kickoff decision 1). The working gate is a **classifier two-sample test**:
-1. Superpose per-particle generated responses into events.
-2. Compute per-event summary features, for real events and for generated events built from the *same* events' particle lists.
-3. Train a 2×64 SiLU MLP: 50/50 split, 800 Adam steps (`scripts/baselines/tracker_v1/tracker_honest_gate.py:107-117`; the calo gate uses the same classifier).
-4. Report the test-half AUC.
-
-**"Honest"** means no truth crutches. On the tracker, the count head *samples* n_hits instead of using the true count. Example: pions honest 0.806 vs truth-count 0.757.
-
-**Gate features:**
-- **Tracker base-8:** n_hits, layer mean/std, r mean/std, z std, frac_inner (layer<12), hits per particle.
-- **Calo:** `event_gate_auc`, 8 energy/multiplicity features, plus width (2026-08-13) and depth (v2). Since 2026-08-25 it is decomposed into marginals vs dependence (`scripts/calo/calo_gate_diagnose.py`). Near ~0.95 the composite saturates, so quote the decomposition (PIPELINE.md §6).
-
-**Noise floor.** Treat single-run deltas below these as noise:
-- Tracker, from-scratch retrains: ~0.05.
-- Calo e± seed spread: ~0.11 on v1 (EM/2026-08-24-floor-band-decomposition-and-seed-replicate.md), 0.003 single-species v2, 0.023–0.046 pooled v2.
-- A-prime model-seed noise: has reached 0.11 (EM/2026-09-28).
-
-**Not yet done:**
-- **M3:** event assembly, with superposition, a noise process and μ ∈ {30, 60, 140, 200}.
-- **M4:** two-sample test on overlaid full events, eventually ACTS.
-- **No combined tracker+calo event gate exists.**
+- **What exists.** Given a list of truth particles, the code generates each particle's detector
+  response: hits in the tracker and energy deposits in calorimeter cells.
+  - Tracker: an autoregressive model that emits a particle's hits one at a time, from the inside
+    out. Each hit is a choice of detector module plus a position on that module.
+  - Calorimeter: a flow-matching model that generates each shower as a cloud of points. The points
+    are then snapped onto the real calorimeter cells.
+  - Both models are conditioned on the full simulated particle list, including secondary particles
+    at their true production points.
+- **What does not exist yet.** There is no generator for the particles themselves, no coupling
+  between the tracker and calorimeter models, and no assembly of full events at realistic pileup.
+- **Best results.** These come from a classifier that tries to tell real events from generated
+  ones (§1). An AUC of 0.5 means it cannot tell them apart; lower is better.
+  - Tracker: 0.617 on held-out data, down from 0.77 for the first working version.
+  - Calorimeter: 0.90 to 0.94, or 0.79 with a post-processing step whose legitimacy is an open
+    decision (§6.1).
+- **Three most valuable next steps:**
+  1. Calorimeter: decide whether to accept the collision resolver, or build cell exclusion into
+     the model (§6.1).
+  2. Tracker: rotate each module's local coordinate frame so generated hits lie on the silicon
+     (§6.2).
+  3. Connect the already-trained incidence model to both subsystems (§6.3).
+- **Read §5 before trusting any number.** Several results in this project's history were artefacts
+  of data-handling mistakes.
 
 ---
 
-## 2. How it got here
+## 1. Goal, terms, and measurement
 
-**Branches:**
-- `main` was the April 2026 two-stage set-diffusion baseline, now tag `diffusion-baseline` (described in `archive/docs/pileup_generation_plan.md`).
-- `v7-caloset` is the v1–v7 tokenized-AR line.
-- Since 2026-07-06 all work has been on `flow-response`: per-particle heads, tracker AR, calo flow matching.
+### Goal
 
-**Before the pivot (v-line,** `v7-caloset:README.md`**):**
-- Direct regression and physics helix/shower models were untrainable (NaNs).
-- v1–v4: hybrid AR + voxel-diffusion calo. The diffusion calo plateaued (loss ≈ 0.53, not an AUC).
-- v5/v6: fully tokenised. Track count matched exactly 71.7% of the time, but the tracks were incoherent.
-- None of these numbers are comparable with the gate.
+The end goal is a fast, learned replacement for the detector-simulation step of **pileup**
+production. Pileup is the many low-energy proton–proton collisions that happen alongside the
+interesting one in each LHC bunch crossing.
 
-**Tracker line (flow-response)**
+- **Input:** generator-level particles from minimum-bias collisions.
+- **Output:** tracker hits and calorimeter cell deposits, to overlay on simulated hard-scatter
+  events.
+- **Pileup level:** set by superposing a Poisson-distributed number (mean μ) of single collisions.
+- **Training data:** the pre-simulated ColliderML `pileup_only_pu0` sample (one collision per
+  event, no pileup). No new Geant4 simulation is needed.
 
-| date | step | headline | source |
-|---|---|---|---|
-| 07-08 | first event gate (pions, truth counts) | 0.997 (exposure bias) | plan M1 |
-| 07-09 | absolute positions + vertex-anchored seed; 128 → 512 bins | 0.855 → 0.756 | git 9e4e128, d29de96 |
-| 07-12–14 | tracker v2 (state-carrying AR + stop head) | direction supervision 0.58 → 0.65; state feedback backfires | `archive/docs/tracker_v2_impl.md` |
-| 07-14 | **event-join bug found** (§5.1); honest pion gate | 0.806 | git f362ca3 |
-| 07-15 | **v1 milestone**: honest, all charged species | **0.77** | TRACKER_GATE_FINDINGS.md |
-| Jul | v1 drift fixes: temperature, single-hit placement, vertex anchoring ×2, jitter, momentum-z, 150k steps | all failed | TRACKER_GATE_FINDINGS.md "What we tried" |
-| 08-06 | **v3 surface-local**: token = one of 18,824 (volume, layer, surface) modules + local coordinates | matched pion 0.9996 → 0.80 | EM/2026-08-06-surface-local-tracker-v3.md |
-| 08-10 | teacher-forcing test proves exposure bias → **scheduled sampling** | pion honest 0.596 | EM/2026-08-10-v3-exposure-bias-scheduled-sampling.md |
-| 08-10 | **all-species v3 + SS** | **0.6105** (shard 0) | EM/2026-08-10-all-species-v3-ss-beats-deliverable.md |
-| 08-10 | v4 helix anchor (layer + deviation from analytic helix) | coherence fixed, gate regressed to 0.78 | EM/2026-08-10-helix-anchor-prebuild.md |
-| 09-07 | v3 "local" frame found to be **not rotated**; generated hits sit off the silicon plane | 2.35 / 6.54 mm off-plane vs real 0 | EM/2026-09-07-tracker-v3-local-frame-is-not-rotated.md |
+**What the code does today** is narrower: detector response *given the true particle list*. The
+gate numbers below are valid for that task only. They are not fast-simulation performance numbers.
+A fast-simulation claim needs a generator for secondary particles (§3.5), because about 74% of the
+particles in an event are secondaries.
 
-**Calo line (flow-response)**
+### Terms
 
-| date | step | headline | source |
-|---|---|---|---|
-| 07-06 → 07-09 | CaloClouds-style flow spike; photon gate 0.994 → ~0.55 (energy mixture, quantile norm, count dither) | GO | plan M2 |
-| 08-12/13 | held-out audit (shard 5); species census (e± = 48% of energy, unmodelled) → 17-class multispecies; width added to gate | photon 0.557 → 0.805 once width is visible | EM/2026-08-12-*, 2026-08-13-* |
-| 08-14 | `helix_at_z` sign bug fixed; **Phase 1** truth-helix-anchored core | e⁻ 0.746, π 0.806 (v1, 2-D) | EM/2026-08-14-phase1-helix-anchored-core-RESULT.md |
-| 08-14 → 08-16 | anchor conditioning, auto-anchor, separate trunks, log-n, floor buckets, partition | all failed or partial (§4) | |
-| 08-24 | **data-contract audit**: calo pipeline was 2-D, "showers" were over-split fragments, depth discarded → **v2 slice** (re-attributed to the calo-incident ancestor, 3-D) | e± 0.81 (not comparable to v1) | EM/2026-08-24-calo-v2-first-3d-model.md |
-| 08-25 | gate decomposition: the defect is mostly *dependence* (copula 0.70 vs marginals 0.60); pooling species costs 0.08–0.10 on e± | | EM/2026-08-25-* |
-| 08-27 | ECAL/HCAL step; coherence is hadron-only; the "floor pile" does not exist | | EM/2026-08-27-* |
-| 09-07 | floor atom removed; `--energy_pos` mechanism confirmed | | EM/2026-09-07-* |
-| 09-15/16 | ODD cell geometry derived and confirmed against the XML; snap-to-cell; cell-cap and wrap bugs found; generated cells *sparser* than real | snapped all-species 0.946 | EM/2026-09-15-*, 09-16 |
-| 09-28/29 | **A-prime** (set attention + joint log-E flow): cross-attention gives coherence but 13% cell collisions; a collision resolver recovers the gate | cross 0.936 merged / **0.787** resolved; self-only 0.905 | EM/2026-09-28-*, 2026-09-29-* |
+**Physics and detector**
 
-**Other heads:**
-- **Count head**, built 07-14. The 08-06 "pions undercounted" result was a normalisation mismatch; fixed 08-10.
-- **Incidence head**, 08-24.
-- **Cascade spikes**, 07-08; direction set 08-24.
+| term | meaning |
+|---|---|
+| ODD | Open Data Detector, the simulated detector ColliderML uses. |
+| Geant4 | The standard full detector simulation. It is what this project aims to replace. |
+| ACTS | Track-reconstruction software. Reconstructing generated hits with it is the eventual, stronger validation. |
+| primary / secondary | A primary comes straight from the collision. A secondary is produced later, for example when a photon converts to e⁺e⁻ or a pion hits a nucleus in the detector material. |
+| cascade | The tree of secondaries that a primary produces. |
+| module | One silicon sensor in the tracker. There are 18,824, each identified by (volume, layer, surface). |
+| ECAL / HCAL | Electromagnetic and hadronic calorimeters. ECAL has fine layers (5 mm pitch) and receives 72% of the energy; HCAL has coarse layers (51 mm). |
+| shower | All calorimeter deposits from one incoming particle. |
+| pT, η, φ | Transverse momentum, pseudorapidity (a measure of polar angle), and azimuthal angle. |
+| helix | The path of a charged particle in the detector's magnetic field. |
+| zero-suppression threshold | Cells below 50 keV are not recorded. The code calls this "the floor". |
+
+**Models and code names**
+
+| term | meaning |
+|---|---|
+| tracker v1 | First working tracker. Each step predicts a detector layer plus a position offset within that layer. |
+| tracker v3 | Current tracker. Each step predicts a module plus a position relative to that module. The code calls it "surface-local". |
+| tracker v4 | Experimental tracker. Each step predicts the deviation from an analytic helix. Pions only. |
+| count head | Predicts how many hits a particle leaves (1 to 48). |
+| incidence head | Predicts whether a particle leaves any trace at all, in the tracker and in the calorimeter. |
+| calo v1 / v2 | Two versions of the calorimeter training data, not two models. v1 was 2-D and split showers into fragments. v2 is 3-D, and each shower is assigned to the particle that entered the calorimeter. |
+| baseline (calo) | The calorimeter model in which each cell is drawn independently, given the particle and a per-shower summary. |
+| A-prime | A calorimeter model in which a shower's cells attend to one another (set attention), and each cell's energy is generated jointly with its position. It has two variants: *cross*, where cells see each other, and *self-only*, where each cell sees only itself (a matched control). |
+
+**Evaluation**
+
+| term | meaning |
+|---|---|
+| gate | The classifier test described below. |
+| count-sampled gate | The tracker gate with hit counts drawn from the count head instead of taken from truth. Scripts call it "honest". |
+| snap / collision / merge | Generated calorimeter points are moved onto the nearest real cell (snap). When two points from one shower land in the same cell, that is a collision, and the two are summed (merge). Real showers almost never collide (0.03% of cells). |
+| resolver | Post-processing that moves each colliding point to the nearest free neighbouring cell. |
+| marginals vs dependence | The gate's error can be split in two: each feature's own distribution is wrong (marginals), or the relationships between features are wrong (dependence, also called the copula). `scripts/calo/calo_gate_diagnose.py` measures each. |
+| coherence | Whether a shower's cells are spatially correlated with each other, as real hadron showers are. |
+| `frac_near_floor` | The fraction of a shower's cells just above the zero-suppression threshold. For a long time it was the feature that best separated real from generated calorimeter events. |
+| seed | The random seed of one training run. Different seeds of the same configuration give different gate values (see the noise floor below). |
+
+### How it is measured
+
+ACTS-level validation was deferred, so the working measure is a classifier two-sample test:
+
+1. For each real event, generate a response for every particle in it, using the same particle list.
+2. Compute summary features for each event, for both the real and the generated version.
+3. Train a small MLP (2×64, SiLU, 800 Adam steps, 50/50 split) to tell real from generated
+   (`scripts/baselines/tracker_v1/tracker_honest_gate.py:107-117`; the calorimeter uses the same
+   classifier).
+4. Report the AUC on the test half.
+
+**Gate features**
+- **Tracker:** hit count, mean and spread of layer and radius, spread of z, fraction of hits in the
+  inner layers, and hits per particle.
+- **Calorimeter:** 8 to 12 energy, multiplicity, width, and depth features. Near an AUC of 0.95 the
+  composite number saturates; in that range, quote the marginals/dependence split instead.
+
+**Noise floor.** Treat smaller single-run differences as noise:
+- Tracker, retraining from scratch: about 0.05.
+- Calorimeter, pooled all-species models on calo v2 data: 0.02 to 0.05.
+- Calorimeter seeds have differed by as much as 0.11 on calo v1 data. Every A-prime variant has
+  only one seed.
+
+**Not yet built:** full-event assembly at μ = 30 to 200 with a noise model; a two-sample test on
+overlaid full events; and any gate that scores the tracker and calorimeter together.
+
+---
+
+## 2. How the approach got here
+
+The project went through three approaches. Each change was a response to a specific failure.
+
+1. **Whole-event generation.** The first attempt was a two-stage set-diffusion model (git tag
+   `diffusion-baseline`). It was followed by a series of models (branch `v7-caloset`) that
+   tokenised whole events and generated them autoregressively, with a diffusion model over voxels
+   for the calorimeter.
+   - Direct regression and explicit physics models (helix and shower parameterisations) did not
+     train stably.
+   - The calorimeter diffusion model stopped improving.
+   - The fully tokenised model got the number of tracks exactly right 72% of the time, but the
+     tracks themselves were incoherent.
+   - **Lesson:** generating whole events spends the model's capacity on bookkeeping. That led to
+     the move to per-particle models. None of these numbers can be compared with the gate.
+
+2. **Per-particle models** (branch `flow-response`, carried into `main`).
+   - **Tracker.** v1 reached 0.77, then stalled because generated hits drifted steadily outward.
+     The fix was a change of representation, not a training trick: v3 predicts a module (a
+     discrete choice, so the radius cannot drift) plus a bounded position on it. The remaining
+     drift was then shown to be exposure bias. The model is trained on true hit histories but
+     generates from its own, so its errors compound. Training on partly self-generated histories
+     (scheduled sampling) fixed it and brought the gate to 0.61.
+   - **Calorimeter.** A point-cloud flow model in the style of CaloClouds worked well for photons
+     early on. Extending it to all particle types exposed problems with the training data rather
+     than the model: showers had been split into fragments, the depth coordinate had been dropped,
+     and electrons and positrons (48% of the energy) were not modelled. Rebuilding the data
+     (calo v2) changed every number.
+
+3. **Calorimeter cell structure.** Snapping generated points onto the real cell grid showed that
+   generated cells collide far more often than real ones. The collisions come from the model
+   drawing cells independently, not from cells being packed too densely: generated cells are
+   actually *more* spread out than real ones. That motivated A-prime, in which cells attend to each
+   other. A-prime reproduces real cell spacing and hadron coherence for the first time, but it
+   collides 4× more often. The collision resolver recovers the gate. Whether the resolver is
+   acceptable is the main open decision.
+
+The incidence head and the secondary-particle studies were built along the way. Their state is in
+§3.4 and §3.5.
 
 ---
 
 ## 3. Current state per component
 
+Checkpoint paths are relative to `$GENPU_DATA/checkpoints/`.
+
 ### 3.1 Tracker
 
-**Best: v3 surface-local + scheduled sampling.**
-- Checkpoint: `checkpoints/tracker/surface_ms_v3_ss/checkpoint_050000.pt`. Count head: `count_head_d0_selfnorm.pt`.
-- Honest gate **0.6105** vs v1 0.77; pion-only 0.596.
-
-**Caveats:**
-- **The 0.6105 is in-sample.** `jobs/tracker/gate_ms_honest.sh` scores `--shard 0`, and the slice was built from shards 0–2. "Honest" there means count-driven, not held-out.
-  - The held-out metric suite on shard 5 (`jobs/tracker/tracker_metrics.sh`) gives **0.617**, so the result holds. Quote the held-out figure.
-- **v1's 0.77 was never re-run through the current gate.** Like-for-like is claimed but unverified (EM/2026-08-10 caveat).
-- Training was not converged (val_surf 2.62; 25k steps gave 0.66, 50k gave 0.61).
-
-**Best coherence: v4 helix** (`helix_pion_v4/checkpoint_050000`, pions only, gate 0.78). An 18.5% clipped low-pT tail inflates r_std.
-
-**Open:**
-- **(a)** Rotated module frame, see §6.2.
-- **(b)** The position heads never see the sampled module embedding. Untested.
-- **(c)** v3 vs v4 needs reco-level ACTS. That needs the `tracks` subset, which is not downloaded.
-- **(d)** Fix v4's tail.
-- **(e)** Longer v3 training.
-- **(f)** Tracker incidence is not wired in.
-- **(g)** 44.7% of modelled charged particles are 1-hit stubs. In scope?
+- **Best model:** v3 with scheduled sampling, `tracker/surface_ms_v3_ss/checkpoint_050000.pt`,
+  with the count head `tracker/count_head_d0_selfnorm.pt`.
+- **Gate:** 0.617 on held-out shard 5 (`jobs/tracker/tracker_metrics.sh`). Quote this figure.
+  - The often-cited 0.6105 (`jobs/tracker/gate_ms_honest.sh`) is scored on shard 0, which was part
+    of the training data.
+  - Pions only: 0.596.
+- **Caveats:**
+  - v1's 0.77 was never re-run through the current gate code, so the comparison is assumed to be
+    like-for-like but has not been checked.
+  - Training had not converged: 25k steps gave 0.66 and 50k gave 0.61.
+- **v4 (helix-based, pions only):** `tracker/helix_pion_v4/checkpoint_050000.pt`. Its tracks are
+  coherent by construction, but its gate is worse (0.78) because 18.5% of low-pT tracks are clipped.
+- **Open questions:**
+  - The module frame is not rotated (§6.2).
+  - The position heads never see which module was sampled. The effect of that is untested.
+  - Choosing between v3 and v4 needs ACTS reconstruction, which needs the `tracks` data subset
+    (not yet downloaded).
+  - 44.7% of modelled charged particles leave exactly one hit. Should they be in scope?
 
 ### 3.2 Count head
 
-- Categorical P(n_hits | particle) over 1..48. Matches the n_hits shape (mean 10.06 vs real 9.97 for pions; EM/2026-08-10).
-- It **cannot emit 0**, so zero-hit particles must come from the incidence head. The tracker zero-trace rate is 59.6%.
-- **Fixed during handover:** the trainer did not bake the input normalisation into the model, so the checkpoint in use had been patched by hand.
-  - `scripts/tracker/count_head_experiment.py` now does it.
-  - Applied to the original `count_head_d0.pt`, the new save logic reproduces `count_head_d0_selfnorm.pt` exactly.
-  - `jobs/tracker/count_head.sh` is the recipe.
+- Predicts the number of hits as a category from 1 to 48. The distribution matches: for pions the
+  mean is 10.06 generated vs 9.97 real.
+- It **cannot predict 0**. Particles with no hits have to come from the incidence head; 59.6% of
+  particles leave no tracker trace.
+- The checkpoint stores its own input normalisation. Recipe: `jobs/tracker/count_head.sh`.
 
 ### 3.3 Calorimeter
 
-There are two incomparable eras. Gate features are partition-dependent, so v1 and v2 numbers cannot be compared (EM/2026-08-24-gate-features-are-partition-dependent.md).
+All results below use calo v2 data, all 17 particle types, held-out shard 5,
+`--max_cells 4096 --snap_cells`, and one seed each.
 
-- **v1 (2-D, fragment "showers"), superseded:** Phase 1 anchored models (`pion_anchor`, `electron_anchor`). Its "e± core solved" headline was carried by born-inside fragments (EM/2026-08-24-phase1-headline-carried-by-fragments.md).
-- **v2 (3-D, re-attributed), current.** All 17 species, held-out shard 5, `--max_cells 4096 --snap_cells`, one model seed each:
-
-| arm | checkpoint | merged gate | resolved (diagnostic) |
+| model | checkpoint | gate (cells merged) | gate with resolver |
 |---|---|---|---|
-| baseline | `calo_flow/multispecies_v2_s0/checkpoint_060000.pt` | 0.9451 | 0.9346 |
-| A-prime self-only | `calo_flow/ms_aprime_selfonly_s0/checkpoint_060000.pt` | **0.9045** | 0.8942 |
-| A-prime cross | `calo_flow/ms_aprime_cross_s0/checkpoint_060000.pt` | 0.9361 | **0.7867** |
+| baseline | `calo_flow/multispecies_v2_s0/checkpoint_060000.pt` | 0.945 | 0.935 |
+| A-prime self-only | `calo_flow/ms_aprime_selfonly_s0/checkpoint_060000.pt` | **0.905** | 0.894 |
+| A-prime cross | `calo_flow/ms_aprime_cross_s0/checkpoint_060000.pt` | 0.936 | **0.787** |
 
-- Dedicated single-species e± v2 models do better than pooled: `electron_v2_s{0,1}` 0.81, and `ele_noatom_s0` 0.817 with the best cell-energy match on record.
-- A-prime is opt-in and ~5.8× slower (36 → ~205 µs per particle).
-
-**ECAL vs HCAL** (EM/2026-08-27-calo-ecal-hcal-step-vs-shower-physics.md; PIPELINE.md §3):
-- ECAL is 71.5% of the energy, at 5.05 mm layer pitch. HCAL is 28.5%, at 51 mm, with a 3.06× cell-energy step.
-- ECAL cell geometry is closed and validated. HCAL is confirmed against the ODD XML and snaps at 0.974; the residual is face-boundary assignment.
-- Coherence is a hadron property: EM showers need only the one-point profile.
-- `width_std` (~0.67) is a standing defect on every arm.
+- A-prime cross is the only model that reproduces real cell spacing and hadron coherence. Its
+  higher collision rate (13% of points, vs 3.6% for baseline) accounts for the whole gap between
+  0.936 and 0.787 (EM: *calo-aprime-merge-explains-cross-gate-CONFIRMED*).
+- The resolver result has a limit. The gate's features are per-event sums and widths, and moving a
+  point one cell over changes none of them. So the gate cannot say whether the resolver's
+  placements are realistic.
+- Models trained on electrons and positrons alone do better on those particles than the pooled
+  model: `electron_v2_s{0,1}` score 0.81, and `ele_noatom_s0` scores 0.817 with the best
+  per-cell energy match recorded.
+- A-prime is about 6× slower than baseline (about 205 vs 36 µs per particle).
+- **ECAL vs HCAL** (EM: *calo-ecal-hcal-step-vs-shower-physics*):
+  - The ECAL cell geometry is solved and validated against the ODD description.
+  - HCAL snapping is 97.4% consistent; the remainder is cell assignment at the boundaries between
+    detector faces.
+  - Electromagnetic showers need only the average shower profile. Cell-to-cell correlation
+    matters only for hadrons.
+- **Defect shared by every model:** the spread of shower widths (`width_std`, about 0.67 AUC on its
+  own).
 
 ### 3.4 Incidence head
 
-- Two Bernoullis, P(tracker trace) and P(calo trace), on a shared trunk: `checkpoints/incidence/incidence_s0.pt`.
-- AUC 0.9993 / 0.9890, ECE < 0.001. It reproduces the 3-way joint to ~1e-4 (EM/2026-08-24-incidence-head-WORKS.md).
-- **One seed; not wired into generation.**
-- Only 9.2% of particles are seen by both subsystems, and the outcome is ~94% deterministic in (log E, |vz|, species, vr) (EM/2026-08-24-subsystem-visibility-census.md).
+- Two probabilities from a shared network: does the particle leave a tracker trace, and does it
+  leave a calorimeter trace. Checkpoint: `incidence/incidence_s0.pt`.
+- AUC 0.999 and 0.989, well calibrated (ECE below 0.001).
+- **One seed, and not yet used in generation.**
+- Only 9.2% of particles are seen by both subsystems. The outcome is about 94% determined by
+  energy, vertex position, and particle type.
 
-### 3.5 Cascade / secondary generation
+### 3.5 Secondary particles
 
-- **Gap:** 73.8% of particles are non-primary. They deposit 59.7% of tracker hits; 45.7% of calo energy is conditioned on a secondary (PIPELINE.md §7 4a).
-- **Spikes matched truth** at one level:
-  - conversion fraction 0.6153 → 0.6148;
-  - pion nuclear interaction fraction 0.4384 → 0.4391, multiplicity 3.07 → 3.09;
-  - the conversion loop closed through the tracker head.
-  - Sources: `scoping_secondary_cascade.md`; scripts in `scripts/spikes/cascade/`.
-- **Direction set 2026-08-24: primaries in, with a learned cascade.**
-  - One recursive model on [log E, η, vr, vz, pdg].
-  - The cascade is shallow: 3 levels carry 96.5% of tracker hits.
-  - Sources: EM/2026-08-24-cascade-depth-and-primaries-in-scoping.md, …-cascade-one-recursive-model-CONFIRMED.md.
-  - Note: the case for it is *architectural* (a self-contained generator), not speed.
-- **Untested:** depth 2–4 and error compounding.
-- **Conditioning gaps:** no φ in `build_conversion_slice.py:54`, and the charged helix path is not captured.
+- **Size of the gap:** 74% of particles are secondaries. They produce 60% of tracker hits, and 46%
+  of calorimeter energy is deposited by particles conditioned on a secondary.
+- **Prototypes match the truth at one level of the cascade:**
+  - photon conversion fraction: 0.615 generated vs 0.615 real;
+  - pion nuclear-interaction fraction: 0.438 vs 0.439, with daughter multiplicity 3.07 vs 3.09;
+  - conversions were passed through the tracker model end to end.
+  - Code: `scripts/spikes/cascade/`; design notes: `scoping_secondary_cascade.md`.
+- **Chosen design:** generate primaries only, then apply one learned recursive model, conditioned
+  on [log E, η, production radius, production z, particle type], about 3 to 4 times. Three levels
+  of the cascade account for 96.5% of tracker hits, and depth in the cascade adds nothing once
+  energy and position are known (EM: *cascade-one-recursive-model-CONFIRMED*). The argument for
+  this design is a self-contained generator, not speed.
+- **Untested:** running more than one level, and how errors compound across levels.
+- **Missing conditioning:** φ is not used in `build_conversion_slice.py:54`, and the charged
+  particle's helix path is not captured.
 
 ### 3.6 Full-event assembly
 
-- Not started (PIPELINE.md §7 gap 5).
-- The calo gate double-counts cells shared between particles: 3.5% at PU0, more at higher μ.
+- Not started.
+- The calorimeter gate double-counts cells shared between particles: 3.5% of cells with one
+  collision per event, more at higher pileup.
 
 ---
 
-## 4. What failed, and why
+## 4. Ideas that were tried and failed
 
-**Tracker**
-- **v1 drift fixes**, none of which beat 0.77 (TRACKER_GATE_FINDINGS.md):
-  - sampling temperature: worse, 0.865;
-  - count-routed single-hit placement: 0.888, breaks the joint distribution;
-  - vertex anchoring (two retrains): an additive logit bias cannot move the seed, and the seed was not the lever;
-  - zero-mean input jitter vs a *directional* bias;
-  - momentum-z feature: −10% drift only;
-  - helix-z reparametrisation: retired 07-09;
-  - 150k vs 70k steps: no gain.
-- **The root cause took three tries.**
-  1. Blamed the seed, then later-hit drift.
-  2. Then shown to be an artefact of the unbounded ±60 mm layer residual (fixed by v3; EM/2026-08-06).
-  3. Then, in v3, exposure bias (fixed by scheduled sampling; EM/2026-08-10).
-- **Tracker v2 state feedback** backfires, and its slice used the buggy source join.
-- **v3 vertex seeding** was dropped: the "too-inner seed" was a population artefact.
+Each idea below was a reasonable thing to try, was tested, and did not work. They are listed so
+they are not repeated without a new argument.
 
-**Calo: energy and floor**
-- **Energy head conditioned on the sampled global latent or partition:** much worse (photon 0.557 → 0.82–0.94). Cause: a sharp function of a noisy input (EM/2026-08-13-calo-energy-fix-2x2…).
-  - The claim that "the energy tail drives pion 0.81" was falsified: physical bounds moved the gate by 0.000.
-- **Width normalisation:** width is 83–93% core, not intrinsic (EM/2026-08-13-calo-width-in-global-FAILED.md).
-- **Separate trunks:** photon regressed 0.558 → 0.680, and this was real, not undertraining.
-- **Anchor conditioning and the auto pT-split anchor:** the mechanism was fixed but the gate got worse, from a discontinuous target (EM/2026-08-14-anchor-cond-and-auto-anchor-FAILED.md). The "missing multiplicity" explanation was itself later overturned.
-- **The "cells need to know about each other" floor hypothesis:** falsified (EM/2026-08-16-floor-iid-test-FALSIFIED…), then reopened for *cross-feature* dependence on 2026-08-25.
-- **Partition as the n=1 fix:** mechanism confirmed, delivery rejected.
-- **Floor buckets:** the gain was seed noise.
-- **The floor atom itself:** its premise was false (zero cells sit at log(5e-5), not in a zero-suppression pile). Removed, and it was not load-bearing (EM/2026-09-07-calo-floor-atom-removed…).
+### Tracker
 
-**Calo: conditioning and structure**
-- **Phase 4, calo conditioned on the generated track's end state:** the plan's "novel contribution".
-  - Falsified 08-16, reopened 08-24 (the premise pooled fragments), then re-settled 08-24: at most a 1.16–1.20× gain in η and nothing in φ.
-  - Not built (EM/2026-08-24-q3-clean-phase4-resettled.md).
-- **"frac_near_floor resolved by v2":** overturned. The marginal is right but the correlations are wrong, and pooling re-breaks it.
-- **"Bremsstrahlung not needed"** (Phase 0) was reversed by Phase 1.
-- **Collisions:**
-  - "Tune the core density" was ruled out: generated cells are *sparser* than real (EM/2026-09-16).
-  - "The generator under-merges" was reversed: it over-concentrates (EM/2026-09-15-…OVER-concentrates…).
-- **Discrete cell-ID head:** off the table, vocabulary ~2×10⁷.
-- **Decay head:** not needed in the truth-conditioned scope.
+| idea | result | why it failed |
+|---|---|---|
+| Fix v1's outward drift with training or sampling changes: lower sampling temperature, a learned bias placing the first hit, random noise on the fed-back history, the helix-expected z as an extra input, or longer training (150k steps). | None got the gate below 0.77. The z input reduced drift by only 10%. | The drift came from the representation. v1 predicts a radial offset within a layer that can grow without bound. Changing the representation (v3) fixed it. |
+| Place one-hit particles with a separate physics rule instead of the autoregressive model. | No better than the model it was added to. | It fixed each feature's distribution but broke the relationships between them. |
+| Carry an explicit direction state from step to step (tracker v2). | Worse. | Feeding back its own state amplified errors. Its training data also had the event-join error (§5), so the result is not clean. |
+| Anchor the start of the v3 hit sequence on the vertex. | Dropped. | The "first hit too far in" symptom came from mixing populations (tracks that start in the endcap), not from a real defect. |
+| Predict the deviation from an analytic helix (v4). | Coherent tracks, but gate 0.78. | The analytic helix breaks down for low-pT curling tracks, and 18.5% of them are clipped. Fixable, and still open (§6.6). |
+
+### Calorimeter: energy and the zero-suppression threshold
+
+| idea | result | why it failed |
+|---|---|---|
+| Condition cell energies on the sampled shower total, or rescale cells to add up to it ("partition"). | Photon gate went from 0.557 to 0.82–0.94. | Each cell's energy becomes a sharp function of a noisy input. Totals improve, but each cell's energy distribution gets worse. |
+| Express point positions in units of each shower's own width. | Worse. | 83–93% of the width variation comes from where the shower core lands, not from the shower itself. |
+| Give each output head its own conditioning network. | Helped pions and e±; photons got worse (0.558 to 0.680, confirmed with longer training). | Not a failure overall, but not a universal improvement. |
+| Choose the helix anchor point by pT, or feed the anchor type to the shower model. | Gate worse. | It made the target discontinuous. |
+| Make cells depend on each other to fix `frac_near_floor`. | Rejected at the time. | Real data shows almost no extra variance in this quantity for such a model to capture. The defect was in showers of one or two cells. Cell-to-cell dependence later returned for a different reason (spatial coherence) and became A-prime. |
+| Rescale cell energies after generation to fix one-cell showers. | Mechanism confirmed, rejected as a fix. | It changes every cell's energy to fix a defect that lives in the smallest showers. |
+| A separate point mass placing cells exactly at the threshold ("floor atom"). | Removing it changed nothing and improved the per-cell energy fit. | Real cells never sit exactly at the threshold, so its premise was wrong. The replacement is a distribution truncated at the threshold (§6.4). |
+| Bin the probability of near-threshold cells by cell count. | The apparent gain was seed noise. | |
+
+### Calorimeter: conditioning and structure
+
+| idea | result | why it failed |
+|---|---|---|
+| Condition the calorimeter on where the generated track ended. This was the original plan's intended novel contribution ("Phase 4"). | Not built. | At best a 1.2× improvement in η and none in φ, for a minority of particles. That is an upper bound measured with the *real* track endpoint; a generated endpoint adds the tracker's own error. |
+| Fix collisions by making shower cores less dense. | Ruled out. | Generated cells are already 2.1× *more* spread out than real ones. Collisions come from cells being independent, not from density. |
+| Generate cell IDs directly with a classifier over all cells. | Ruled out. | There are about 2×10⁷ cells. |
+| Send EM and hadron showers to separate models. | Ruled out. | Coherence varies continuously across particle types. One attention model conditioned on particle type covers both. |
+| A mixture of per-species experts; a separate flow (ShowerFlow) for the per-shower summary. | Planned, never run. | Superseded by the pooled, type-conditioned model and by A-prime. |
 
 ---
 
-## 5. Bugs and pitfalls that already produced wrong results
+## 5. Traps in the data and code
 
-Each of these happened at least once. Check new results against this list.
+Each of these has produced at least one wrong result. Check new work against this list.
 
-1. **Joining source tables by row index instead of `event_id`.** Agreement is 0.000.
-   - It invalidated all July source-read diagnostics and resurfaced in a later probe as a fake ~12% π⁰ tracker rate.
-   - `preprocessing.py` is correct. The scripts that did it are in `archive/dead/`.
-2. **Hit order in stage2 shards is arbitrary.** An unstable sort, now fixed in code, but the shards on disk keep it.
-   - The inner→outer r-sort happens only in the slice builders (`scripts/data/build_tracker_surface_slice.py:85` for v3, `scripts/baselines/tracker_v1/build_tracker_slice.py:87` for v1). Anything reading `tracker_hits_flat` directly must sort itself; "the last stored hit" is not the outermost.
-3. **`surface_id` is reused across layers.** The module key is (volume, layer, surface). An arithmetic key collided and faked a ~500 mm tail.
-4. **Stage2 lacked the particle's own id**, so the parent→child graph could not be rebuilt.
-   - Fixed in code (`preprocessing.py:258`). Existing shards rely on the `shard_XXXX_pids.npz` sidecar from `scripts/data/build_cascade_graph.py`.
-5. **Calo Δφ not wrapped** in `calo_metrics.py`. Every width/Δφ number before 2026-09-15 is affected: `width_std` 0.50 was really 0.70.
-6. **v2 calo column order:** index 2 is depth and energy is last. This was silently misread twice (PIPELINE.md §3).
-7. **`calo_metrics` recomputed the anchor from stage2**, which silently undid re-attribution. It now reads the slice.
-8. **`--pdg_class` was ignored with `--real_slice`.**
-9. **`helix_at_z` endcap sign bug:** every Phase 0b number was wrong. A silent fallback hid curlers (EM/2026-08-14-helix-endcap-sign-bug…).
-10. **`sample_showers` cap of `max_cells=128`** destroyed 6.87% of cells, hadron-selectively.
-    - Checkpoints made before 2026-09-15 still default to 128, so always pass `--max_cells 4096`.
-11. **Count-head normalisation mismatch** faked "pion undercounting". An earlier one faked r_mean 162 / AUC 0.96. The trainer now bakes the normalisation (§3.2).
-12. **Over-split calo showers:** grouping by direct depositor made 64.8% of "showers" into fragments, inflated further by a double count.
-13. **The calo pipeline was 2-D despite a 3-D plan.** Depth was dropped in preprocessing.
-14. **Gate features are partition-dependent**, so no v1↔v2 comparison is valid.
-15. **Metric/mechanism conflation:** the frac_near_floor band is 92% mixture draws.
-16. **"Has a parent" is true for ~100% of particles.** The 91.6% secondaries figure is wrong; ~27% are primaries. The wrong figure still appears in `pileup_generator_plan.md:363`.
-17. **Non-finite `perigee_d0/z0`** for 56% of charged particles. A NaN run still wrote a checkpoint reporting "ECE 0.0000".
-18. **Seed noise:** most single-run August calo deltas are uninterpretable (§1).
-19. **Tooling traps:**
-    - a lazy `NpzFile` decompresses on every access (~150× slower);
-    - lattice-diagonal pitch estimates;
-    - fixed-phase symmetry scans: "32 sectors" is really 16;
-    - non-injective merge keys;
-    - a double standardisation once faked 28% collisions.
-20. **Format and compatibility:**
-    - preprocessing writes 6-column tracker hits, but training shards are 5-column (shard 5 was converted by hand);
-    - `--pos_transform quantile` crashes on 3-D slices;
-    - old `pion_v1` / `pion_v2_long` checkpoints are unloadable;
-    - old calo checkpoints load with the floor atom on.
+**Data**
+1. **Join source tables by `event_id`, never by row index.** Joining by row index gives 0%
+   agreement and raises no error. `preprocessing.py` does it correctly.
+2. **Hit order inside the preprocessed shards is arbitrary.** Only the slice builders sort hits from
+   inner to outer (`scripts/data/build_tracker_surface_slice.py:85`). Anything that reads
+   `tracker_hits_flat` directly must sort first: the last stored hit is not the outermost.
+3. **A module is identified by (volume, layer, surface).** `surface_id` alone repeats across
+   layers.
+4. **The preprocessed shards lack each particle's own ID**, so the parent–child tree cannot be
+   rebuilt from them. Use the `shard_XXXX_pids.npz` files from `scripts/data/build_cascade_graph.py`.
+5. **Almost every particle has a parent field set.** That does not make it a secondary: about 27%
+   are primaries. `pileup_generator_plan.md:363` still quotes the wrong figure (91.6% secondaries).
+6. **`perigee_d0` and `perigee_z0` are non-finite for 56% of charged particles.** A run that went
+   NaN because of this still wrote a checkpoint and reported perfect calibration.
+7. **In calo v2 data, column 2 is depth and energy is the last column.** In v1 data column 2 is
+   energy. Always read energy as `pts[:, -1]`.
+
+**Evaluation**
+
+8. **Pass `--max_cells 4096 --snap_cells` to every calorimeter evaluation.** Older checkpoints
+   default to 128 cells per shower, which silently drops 7% of cells, mostly from hadrons.
+9. **Wrap Δφ into (−π, π].** Unwrapped Δφ made the width metrics wrong (`width_std` read 0.50 when
+   it was 0.70).
+10. **Gate features depend on how showers are defined.** Never compare calo v1 and calo v2 gate
+    numbers.
+11. **Normalise each model's inputs with its own training statistics.** A count head fed inputs
+    normalised with another dataset's statistics appeared to undercount pions. Saved checkpoints
+    now carry their own normalisation.
+12. **Check the noise floor** (§1) before reading a small difference as a result.
+
+**Tooling and compatibility**
+
+13. A lazily loaded `NpzFile` decompresses on every access, about 150× slower. Load each array
+    once.
+14. Preprocessing writes 6-column tracker hits, but the training shards have 5 columns. Shard 5 was
+    converted by hand.
+15. `--pos_transform quantile` crashes on 3-D calorimeter data.
+16. The old `pion_v1` and `pion_v2_long` checkpoints cannot be loaded. Old calorimeter checkpoints
+    load with the floor atom switched on.
 
 ---
 
-## 6. Open problems and recommended next steps
+## 6. Open problems and next steps
 
-In the order the documents rank them. Where documents disagree, this section says so; resolving that is your call.
+These are in priority order. Where the project's own notes disagree, that is stated; resolving it
+is your call.
 
-1. **Calo A-prime collision handling** (EM/2026-09-29-calo-aprime-collision-resolver…; STATUS.md open threads).
-   - First measure NN spacing and coherence on resolved cross-attention cells.
-   - If they hold up, accept the resolver as the projection step. Otherwise learn exclusion (cell tokens without replacement); that is gated by HCAL-endcap grid quality.
-   - Add a second seed, and explain self-only's coherence of 1.29.
-   - *Disagreement:* a 09-15 rule says "do not fix the merge", and EM/2026-09-29-merge… keeps 0.936 as the deliverable, while the resolver entry calls cross + resolver the best calo generator on record.
-2. **Tracker rotated module frame** (EM/2026-09-07-tracker-v3-local-frame-is-not-rotated.md; STATUS.md calls it the highest-value tracker item).
-   - Rebuild `module_geometry.npz` with per-module rotation, then the slice, then retrain. It is also a precondition for ACTS.
-   - *Disagreement:* PIPELINE.md §5 reports within-module correlation ρ = 0.001 and says not to fix the degenerate endcap z, while EM/2026-09-07 reports barrel |corr(x,y)| = 1.000. These are different statistics (standardised residuals vs raw plane geometry). Reconcile them before building.
-3. **Wire in the incidence head** for both subsystems. That gives a genuinely honest full event. Replicate its seed first.
-4. **Calo energy floor and edge.**
-   - The truncated mixture at log(5e-5) was deferred until cell projection landed, and that has happened (09-15).
-   - Floor coupling to the shower energy scale; per-species floor; the shared head's lost e± fidelity.
-   - *Disagreement:* STATUS.md (09-07) says not to build truncation yet; the author's notes say to delete the dead floor code and build it.
-5. **Calo geometry follow-ups:**
-   - face-boundary assignment;
-   - snapping endcap depths to planes (PIPELINE gap 3e);
-   - layer-wise energy-fraction and cell-level metrics;
-   - fixing the sector scan;
-   - asking ColliderML to restore `cellID`.
-6. **Tracker follow-ups:**
-   - fix v4's tail;
-   - ACTS reco to decide v3 vs v4 (needs the `tracks` subset);
-   - re-run v1 through the current gate;
-   - a longer v3 run.
-7. **Cascade generator:** needed before any fast-sim claim.
-   - *Sequencing disagreement:* `scoping_secondary_cascade.md` §5 and STATUS.md say build it after M3; EM/2026-08-24-cascade-depth… deliberately moves it ahead of M3.
-8. **M3 assembly** (superposition, noise, μ) and **M4**: not started.
-
-**Do not follow these stale next steps:**
-- ShowerFlow for the GlobalHead (in `archive/docs/calo_tracker_coupling_plan.md` Phase 2; never run).
-- Phase 4 as the "novel contribution" (refuted, §4).
-- The multi-species mixture-of-experts (Phase 5).
+1. **Calorimeter collisions** (EM: *calo-aprime-collision-resolver-recovers-full-gate*).
+   1. Measure cell spacing and coherence on A-prime cross after the resolver has run.
+   2. If they hold up, accept the resolver as part of cell snapping. If not, make the model avoid
+      occupied cells itself, for example by generating cell tokens without replacement. That
+      option depends on the HCAL endcap grid being accurate.
+   3. Either way, train a second seed of both A-prime variants.
+   4. Explain why self-only shows partial coherence (1.29, where about 1.0 was expected).
+   - *Disagreement:* an earlier rule says not to post-process merged cells, and one entry keeps
+     0.936 as the reportable number. The resolver entry calls cross plus resolver the best
+     calorimeter model.
+2. **Rotate the tracker's module frames** (EM: *tracker-v3-local-frame-is-not-rotated*).
+   - v3's positions are centred and scaled per module, but on the global axes; they are not rotated
+     into each sensor's plane. As a result, generated hits sit 2 to 7 mm off the silicon, where
+     real hits sit exactly on it.
+   - To fix: rebuild `module_geometry.npz` with per-module rotations, rebuild the slice, and
+     retrain. This is also needed before any ACTS comparison.
+   - *Disagreement:* PIPELINE.md §5 reports no within-module correlation (0.001), and the entry
+     above reports perfect correlation (1.000). The first is for standardised offsets, the second
+     for raw barrel coordinates. Reconcile them before building.
+3. **Connect the incidence head** to both subsystems, so that particles with no trace are generated
+   rather than taken from truth. Train a second seed first.
+4. **Calorimeter energy near the threshold.**
+   - Replace the removed floor atom with an energy distribution truncated at the threshold.
+   - Make near-threshold behaviour depend on the shower's energy scale and on particle type.
+   - Recover the e± accuracy lost by pooling all particle types into one model.
+5. **Calorimeter geometry follow-ups:** cell assignment at face boundaries; snapping endcap depths
+   to the layer planes; layer-by-layer energy and cell-level metrics; asking ColliderML to restore
+   the `cellID` field.
+6. **Tracker follow-ups:** fix v4's low-pT tail; run ACTS reconstruction to choose between v3 and
+   v4; re-run v1 through the current gate; train v3 for longer.
+7. **Secondary-particle generator.** Needed before any fast-simulation claim.
+   - *Disagreement on ordering:* `scoping_secondary_cascade.md` §5 and STATUS.md put it after event
+     assembly; EM: *cascade-depth-and-primaries-in-scoping* puts it first.
+8. **Full-event assembly** (superposition, noise, μ) and a full-event two-sample test. Not started.
 
 ---
 
@@ -336,45 +403,53 @@ In the order the documents rank them. Where documents disagree, this section say
 
 | document | status |
 |---|---|
-| PIPELINE.md | Most reliable: derived from code, with file:line references. Its "last verified 2026-08-24" header predates later edits. §5 says A-prime has "no trained model yet" (trained 09-28) and maps v3 to `tracker_ar.py` (it is `tracker_module_ar.py`). Gap 3d is answered by EM/2026-09-07-calo-energy-pos-mechanism-CONFIRMED.md, and gap 4b's revisit trigger has fired. |
-| experiment-memory/ | Reliable per entry, but later entries overturn earlier ones; always check for a newer entry on the same topic. |
-| STATUS.md | Rolling log; parts are stale (list below). |
-| TRACKER_GATE_FINDINGS.md | Accurate for v1. Its "bank the tracker at 0.77" and "count head undercounts pions" are superseded (v3 + SS; normalisation fix). |
-| pileup_generator_plan.md | Intent, not implementation. Line 363 (91.6% secondaries) is wrong. The calo is built as (η, φ, depth) + snap, not continuous (x, y, z, E). |
-| archive/docs/* | Superseded plans; read for history only. |
-| CLAUDE.md | Practical notes for AI assistants. Its "current tracker 0.77" and "two-stage" framing are out of date. |
+| PIPELINE.md | Most reliable: derived from the code, with file and line references. Known stale points: §5 says A-prime has no trained model (it has), and it names `tracker_ar.py` for v3 (it is `tracker_module_ar.py`). |
+| experiment-memory/ | Reliable per entry, but check for a later entry on the same topic. |
+| STATUS.md | Running log. Parts are stale (below). |
+| TRACKER_GATE_FINDINGS.md | Accurate for tracker v1 only. |
+| pileup_generator_plan.md | The original intent, not what was built. The calorimeter is built as (η, φ, depth) plus snapping, not as continuous (x, y, z, E). |
+| archive/docs/ | Superseded plans. History only. |
+| CLAUDE.md | Notes for AI coding assistants. Its tracker number (0.77) and two-stage framing are out of date. |
 
 **Stale parts of STATUS.md:**
-- "Current best" was corrected during the handover (2026-11-28): it now states the in-sample caveat and has a calo line. Other sections were left as written.
-- "Open threads" still lists:
-  - "count head is wrong for pions" (overturned 08-10);
+- The "Open threads" section still lists:
+  - "count head is wrong for pions" (it was a normalisation mismatch);
   - "generalise v3" (done);
-  - the 81% / 93% Phase 4 framing (corrected 08-24);
-  - HCAL "12% off-grid" (largely retracted by snap-to-cell 0.974).
-- The "CALO STATE OF PLAY after 2026-08-14" and "Calo" sections present v1 Phase 1 as best.
-- "NOT committed to git" is stale.
-- `particle_ids` is no longer a "BLOCKER".
+  - the original Phase 4 framing (corrected);
+  - HCAL "12% off-grid" (mostly retracted after cell snapping).
+- The early calorimeter sections present calo v1 results as the best.
+- The "NOT committed to git" and `particle_ids` "BLOCKER" notes are stale.
 
-**Unresolved inconsistencies worth a look:**
-- Whether the v2 and A-prime evaluations ran with `partition=True` (the default) or `--no_partition` is not recorded consistently.
-- frac_near_floor 0.5605 vs 0.73–0.74 on pooled v2.
-- Cells per re-attributed shower: 17.9 vs 19.8.
+**Unresolved inconsistencies:**
+- The calo v2 and A-prime evaluations do not consistently record whether energy rescaling
+  ("partition") was on or off.
+- Two values are recorded for `frac_near_floor` on pooled v2 (0.56 and 0.73–0.74).
+- Two values are recorded for cells per shower (17.9 and 19.8).
 
 ---
 
 ## 8. Practical notes
 
-**Compute.** Della A100 80 GB jobs are mostly under an hour (`gpu-test` QoS). The `#SBATCH` lines in `jobs/` show what each step needed.
+**Compute.** Most jobs finish within an hour on one A100 80 GB GPU. The `#SBATCH` lines in `jobs/`
+show what each step needed.
 
 **Storage.**
-- `$GENPU_DATA` is 28 GB: checkpoints 2.2 GB, slices ~10 GB, preprocessed 4 GB, particle tables 8.8 GB.
-- The raw cache on Della holds **two complete copies** of the ColliderML download, `genpu_cache/CERN___collider_ml-release-1/` and `genpu_cache/datasets/CERN___collider_ml-release-1/`, ~3.6 TB each. Some jobs read one, some the other. One can be freed after checking the copies are identical.
+- `$GENPU_DATA` totals 28 GB: checkpoints 2.2 GB, slices about 10 GB, preprocessed shards 4 GB,
+  particle tables 8.8 GB.
+- The raw cache on Della holds **two complete copies** of the ColliderML download (about 3.6 TB
+  each): `genpu_cache/CERN___collider_ml-release-1/` and
+  `genpu_cache/datasets/CERN___collider_ml-release-1/`. Some jobs read one copy and some the other.
+  After checking they are identical, one copy can be deleted.
 
-**Checkpoints.** `checkpoints/` holds every arm ever trained: 21 stage2 variants, ~20 calo-flow variants, and tracker and incidence models. The current-best ones are listed in §3 and in the README.
+**Checkpoints.** `checkpoints/` holds every model ever trained. The current best ones are listed in
+§3 and in the README.
 
-**Hand-made artefacts with no producing job:**
-- `gate_features/aprime_nosnap10_{baseline,cross,selfonly}.npz`, needed by `jobs/calo/calo_aprime_resolve.sh`.
-- Shards 0–2 preprocessing.
-- Several login-node measurements cited in PIPELINE.md (§5 factorisation, §7 2a cell vocabulary, §7 4a re-measurements) and in EM/2026-09-07-tracker-v3-local-frame-is-not-rotated.md.
+**Files with no job that produces them:**
+- `gate_features/aprime_nosnap10_{baseline,cross,selfonly}.npz`, needed by
+  `jobs/calo/calo_aprime_resolve.sh`;
+- the preprocessed shards 0–2;
+- several measurements made interactively and cited in PIPELINE.md (§5, §7 2a, §7 4a) and in
+  EM: *tracker-v3-local-frame-is-not-rotated*.
 
-**Archive.** Code in `archive/` is not maintained and may not run from its new location. To run it, check out tag `pre-handover-reorg`. [archive/README.md](archive/README.md) lists every move.
+**Archive.** Code in `archive/` is unmaintained and may not run from its new location. To run it,
+check out the tag `pre-handover-reorg`. [archive/README.md](archive/README.md) lists every move.
